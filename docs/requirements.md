@@ -73,6 +73,7 @@ build is refused rather than downgraded.
 | mihomo | `v1.19.33` | `compose.DefaultMihomoImage` |
 | xray-core (REALITY) | `26.6.22` | `compose.DefaultXrayImage` |
 | blocky | `v0.36.0` (override with `dns.tag`) | `compose.DefaultBlockyImage` |
+| Caddy (own-domain `camouflage` site) | `2.11.9` | `compose.DefaultCaddyImage` |
 | wgcf (WARP egress, exits only) | `2.3.1`, stamped on the node at provisioning | `provisioner` bootstrap |
 | AmneziaWG module / tools | whatever `ppa:amnezia/ppa` ships at prep time, then held | `prepare-node.sh` |
 

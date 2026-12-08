@@ -4,7 +4,18 @@ import "fmt"
 
 // DefaultCaddyImage is the pinned web server of the own-domain camouflage site
 // (ADR-0039).
-const DefaultCaddyImage = "caddy:2.10.2-alpine"
+//
+// Bumped 2.10.2 -> 2.11.9. What we care about: the 2.11 line hardens the HTTP
+// front — request headers are capped at 16 KiB, header field names with a dot
+// are dropped, a request read or response write that makes no progress for a
+// minute is aborted, a Host with dot segments or slashes is refused with 400 —
+// and fixes the static file server it runs: ETag collisions between different
+// files. The reverse_proxy, forward_auth and FastCGI fixes do not apply to
+// this site: it serves one static page, answers the REALITY target on loopback
+// and answers or redirects port 80. The other 2.11 breaking changes concern
+// directives the rendered Caddyfile does not contain (client_auth, FastCGI,
+// try_files, encode, map).
+const DefaultCaddyImage = "caddy:2.11.9-alpine"
 
 // CamouflageContainer names the site's container. A container under this name
 // that the agent did not start is a manual prototype the agent adopts.
