@@ -97,7 +97,7 @@ fleet:
                 - mycompany.example
       compose:                              # master container stack; every image+tag is pin-able
         mihomo_image:  metacubex/mihomo
-        mihomo_tag:    "v1.19.33"           # pin a version (NOT :latest, NOT Alpha). Default v1.19.33.
+        mihomo_tag:    "v1.19.34"           # pin a version (NOT :latest, NOT Alpha). Default v1.19.34.
       ssh:                                  # bootstrap target
         host: 203.0.113.1
         port: 22                            # SSH port (optional; default 22)

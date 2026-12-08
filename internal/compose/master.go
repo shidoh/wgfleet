@@ -59,7 +59,16 @@ const (
 	// allocations across a hot reload, DoH dials the query gave up on no longer pile
 	// up, WireGuard devices are initialised lazily, and the crypto/tls CVE-2026-97031
 	// fix.
-	DefaultMihomoImage = "metacubex/mihomo:v1.19.33"
+	//
+	// Bumped 1.19.33 → 1.19.34 (2026-11-11): a length-arithmetic overflow in the
+	// SOCKS listener is fixed — our client VLESS bridge is one — bytes that
+	// arrive together with an HTTP proxy's CONNECT response are no longer lost,
+	// and cached data is drained before an upstream is read. The AmneziaWG option
+	// set is unchanged: every key we render is still read, `random-trailers`
+	// included. The stale WireGuard device after a config reload (#3255) is NOT
+	// fixed here, so the agent's restart on "leaked AmneziaWG device(s) detected"
+	// stays.
+	DefaultMihomoImage = "metacubex/mihomo:v1.19.34"
 	// NetnsHolderSleep is what the namespace holder runs. A shell loop rather than
 	// `sleep infinity`, because the holder now runs the mihomo image (see
 	// netnsHolderImage) and BusyBox's sleep in some builds takes only an integer.

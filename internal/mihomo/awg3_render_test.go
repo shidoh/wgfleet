@@ -88,7 +88,7 @@ func TestAWGOptionPartialAWG3StillVersion3(t *testing.T) {
 	}
 }
 
-// Key spelling from mihomo v1.19.33's AmneziaWGOption: an unknown key is ignored
+// Key spelling from mihomo v1.19.34's AmneziaWGOption: an unknown key is ignored
 // silently, which would bring the proxy up without trailers against an end that
 // sends them.
 func TestAWGOptionRandomTrailers(t *testing.T) {

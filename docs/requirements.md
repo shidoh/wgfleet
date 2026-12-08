@@ -70,7 +70,7 @@ build is refused rather than downgraded.
 
 | Component | Version | Where |
 |---|---|---|
-| mihomo | `v1.19.33` | `compose.DefaultMihomoImage` |
+| mihomo | `v1.19.34` | `compose.DefaultMihomoImage` |
 | xray-core (REALITY) | `26.6.22` | `compose.DefaultXrayImage` |
 | blocky | `v0.38.0` (override with `dns.tag`) | `compose.DefaultBlockyImage` |
 | Caddy (own-domain `camouflage` site) | `2.11.9` | `compose.DefaultCaddyImage` |
