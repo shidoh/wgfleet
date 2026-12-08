@@ -14,6 +14,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/shidoh/wgfleet/internal/agent/reconcile"
@@ -31,6 +32,9 @@ type ForwardPlanner struct {
 	forwardLabel string
 	// extra are additional interfaces that must be allowed across the FORWARD path.
 	extra []string // summary for the client→outbound accept rule
+	// inboundTCP lists the port-scoped hops a DNAT sends across FORWARD, read from
+	// the spec each pass (nil ⇒ none).
+	inboundTCP func(domain.NodeSpec) []InboundTCP
 	// Probes (nil ⇒ real); injected in tests.
 	forwardOn   func() bool
 	chainExists func() bool
@@ -47,9 +51,39 @@ func NewForwardPlanner(component, iface, fallbackIface, forwardLabel string, ext
 	return ForwardPlanner{component: component, iface: iface, forwardLabel: forwardLabel, extra: extra}
 }
 
+// InboundTCP is one TCP port a DNAT forwards from interface In to interface Out.
+// In and Out are iptables interface names (a trailing "+" is a wildcard).
+type InboundTCP struct {
+	In, Out string
+	Port    int
+}
+
+// WithInboundTCP returns a copy of p that also accepts the given port-scoped hops.
+//
+// A DNAT whose target sits behind another interface (the control API, redirected
+// from the management overlay into mihomo's namespace) is not INPUT but FORWARD,
+// and Docker's DROP policy there kills its SYN. The NAT rule looks right, a check
+// run on the host passes through the output chain, and the only visible symptom
+// is a connection that never answers. Scoped to the one port and the one pair of
+// interfaces: the overlay is trusted for management, not for routing through the
+// host.
+func (p ForwardPlanner) WithInboundTCP(fn func(domain.NodeSpec) []InboundTCP) ForwardPlanner {
+	p.inboundTCP = fn
+	return p
+}
+
+// InboundTCPFor reports the port-scoped hops p accepts for spec, so the caller
+// that wires the planner can test it is wired.
+func (p ForwardPlanner) InboundTCPFor(spec domain.NodeSpec) []InboundTCP {
+	if p.inboundTCP == nil {
+		return nil
+	}
+	return p.inboundTCP(spec)
+}
+
 func (p ForwardPlanner) Component() string { return p.component }
 
-func (p ForwardPlanner) Plan(_ context.Context, _ domain.NodeSpec) ([]reconcile.Action, error) {
+func (p ForwardPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconcile.Action, error) {
 	var actions []reconcile.Action
 
 	// 1. IPv4 forwarding (Docker enables it, but the data plane must not depend on
@@ -99,6 +133,19 @@ func (p ForwardPlanner) Plan(_ context.Context, _ domain.NodeSpec) ([]reconcile.
 				match   []string
 			}{"accept return traffic to " + iface + " (DOCKER-USER)", []string{"-o", iface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"}},
 		)
+	}
+	if p.inboundTCP != nil {
+		for _, h := range p.inboundTCP(spec) {
+			if h.In == "" || h.Out == "" || h.Port <= 0 || h.Port > 65535 {
+				continue
+			}
+			port := strconv.Itoa(h.Port)
+			rules = append(rules, struct {
+				summary string
+				match   []string
+			}{"accept " + h.In + " → " + h.Out + " tcp/" + port + " (DOCKER-USER)",
+				[]string{"-i", h.In, "-o", h.Out, "-p", "tcp", "--dport", port, "-j", "ACCEPT"}})
+		}
 	}
 	for _, r := range rules {
 		if p.isRulePresent(r.match) {

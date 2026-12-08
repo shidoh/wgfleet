@@ -166,7 +166,7 @@ func Planners(in Input) []reconcile.Planner {
 			// migration: the interface only exists once the namespace does, the rule is
 			// inert until then, and the alternative is a rule that arrives after the
 			// traffic it has to carry.
-			domain.NetnsHostIface),
+			domain.NetnsHostIface).WithInboundTCP(controlAPIForwards),
 		// Client-facing blocky resolver (ADR-0024): runs after the stack is up so wg0
 		// (the client gateway it binds) exists. Renders config + its own compose,
 		// restarts blocky on change (no hot-reload for upstreams), self-heals when down.

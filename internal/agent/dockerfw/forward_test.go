@@ -134,3 +134,66 @@ func TestNewForwardPlannerFallback(t *testing.T) {
 		t.Errorf("explicit iface: got %q want wg0", p2.iface)
 	}
 }
+
+// A DNAT that forwards a port from one interface into another (the control API,
+// from the management overlay into mihomo's namespace) is a FORWARD hop, so it
+// needs its own DOCKER-USER accept: Docker's DROP policy kills the SYN otherwise.
+func TestForwardPlanner_InboundTCP(t *testing.T) {
+	spec := domain.NodeSpec{Master: &domain.MasterSpec{ExternalController: "192.0.2.10:9090"}}
+	want := []string{"-i", "zt+", "-o", "mih-host", "-p", "tcp", "--dport", "9090", "-j", "ACCEPT"}
+	base := ForwardPlanner{
+		component: "master forwarding", iface: "wg0",
+		forwardLabel: "accept client→uplink forwarding (DOCKER-USER)",
+		forwardOn:    func() bool { return true },
+		chainExists:  func() bool { return true },
+	}
+	inbound := func(domain.NodeSpec) []InboundTCP {
+		return []InboundTCP{{In: "zt+", Out: "mih-host", Port: 9090}}
+	}
+
+	t.Run("inserts the scoped accept when missing", func(t *testing.T) {
+		pl := base.WithInboundTCP(inbound)
+		pl.rulePresent = func(m []string) bool { return strings.Join(m, " ") != strings.Join(want, " ") }
+		acts, err := pl.Plan(context.Background(), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantCmd := "iptables -I DOCKER-USER " + strings.Join(want, " ")
+		found := false
+		for _, a := range acts {
+			if a.Changes() && a.Display == wantCmd {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("expected %q, got %+v", wantCmd, acts)
+		}
+	})
+
+	t.Run("no change when present", func(t *testing.T) {
+		pl := base.WithInboundTCP(inbound)
+		pl.rulePresent = func([]string) bool { return true }
+		acts, _ := pl.Plan(context.Background(), spec)
+		if anyChange(acts) {
+			t.Errorf("expected no change, got %+v", acts)
+		}
+	})
+
+	t.Run("skips incomplete entries", func(t *testing.T) {
+		pl := base.WithInboundTCP(func(domain.NodeSpec) []InboundTCP {
+			return []InboundTCP{{In: "zt+", Out: "mih-host"}, {Out: "mih-host", Port: 9090}, {In: "zt+", Port: 9090}}
+		})
+		pl.rulePresent = func(m []string) bool { return !strings.Contains(strings.Join(m, " "), "--dport") }
+		acts, _ := pl.Plan(context.Background(), spec)
+		if anyChange(acts) {
+			t.Errorf("expected no insert for incomplete entries, got %+v", acts)
+		}
+	})
+
+	t.Run("does not mutate the receiver", func(t *testing.T) {
+		_ = base.WithInboundTCP(inbound)
+		if base.inboundTCP != nil {
+			t.Error("WithInboundTCP must return a copy")
+		}
+	})
+}

@@ -18,6 +18,10 @@ New releases are announced, with the archives attached, in the Telegram channel 
 - **mihomo v1.19.34** (was v1.19.33) on masters, besides the SOCKS fix above: bytes that arrive together with an HTTP proxy's `CONNECT` response are no longer lost, cached data is drained before an upstream is read, and the AmneziaWG option set is unchanged. A config reload still leaves the old WireGuard device running (mihomo #3255), so the agent's repair stays: it restarts mihomo on its next pass. The agent recreates mihomo and the namespace holder it runs in once after the upgrade — one short gap for clients, as with the previous image bump.
 - **Dependencies:** `golang.org/x/crypto` 0.60.0, `x/sys` 0.50.0, `x/term` 0.48.0, `modernc.org/sqlite` 1.64.0 and `go.yaml.in/yaml/v3` 3.0.6, with their transitive updates. `govulncheck` reports nothing.
 
+### Fixed
+
+- **The mihomo dashboard answers on the management overlay again.** Since mihomo moved into its own network namespace, `http://<mgmt_addr>:9090/ui/` redirected into the namespace but Docker's `FORWARD` drop policy discarded the connection, so it timed out from any other host on the overlay (from the master itself it worked). The agent now adds one `DOCKER-USER` accept for exactly that hop: the overlay interface, the namespace link and the control API's TCP port. Nothing else crossing from the overlay is let through.
+
 ## v0.3.7 — 2026-11-27
 
 !!! tip "What stands out in this release"

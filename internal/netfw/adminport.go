@@ -28,6 +28,15 @@ func clashAPIEndpoint(clashAPI string) (addr string, port int, ok bool) {
 	return ip.String(), n, true
 }
 
+// ControlAPIPort is the port the host NAT redirects the control API on, and ok
+// is false when it renders no redirect at all. Anything else that has to let the
+// redirected traffic through (Docker's FORWARD drop) reads it here, so the NAT and
+// the accept cannot disagree about the port.
+func ControlAPIPort(clashAPI string) (port int, ok bool) {
+	_, port, ok = clashAPIEndpoint(clashAPI)
+	return port, ok
+}
+
 // ClientForwardedPorts is the ONE answer to "which of mihomo's ports does the host
 // forward into the namespace on behalf of clients": the Clash API port, and only
 // when the operator has put it in client_admin_ports.

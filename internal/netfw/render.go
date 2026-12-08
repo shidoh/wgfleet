@@ -28,6 +28,10 @@ const (
 // off ZeroTier (open question #5), change it here.
 const mgmtOverlayIface = "zt*"
 
+// MgmtOverlayIptablesIface is mgmtOverlayIface spelled for iptables, whose
+// interface wildcard is "+" rather than nft's "*". Change the two together.
+const MgmtOverlayIptablesIface = "zt+"
+
 // baselineTable is the bootstrap firewall table name (provisioner/templates.go).
 // The exit firewall deletes it on apply, superseding it without a global flush.
 const baselineTable = "wgfleet_baseline"

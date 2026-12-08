@@ -48,6 +48,9 @@ func TestReadingMihomosHostAddressRequiresConsultingTheMove(t *testing.T) {
 		// namespace-local dial is matched on before being redirected to mihomo's real
 		// one. Nothing connects to the value.
 		"operatorAPIAddr": "the match of a redirect into the namespace, never a dial target",
+		// Reads only the PORT the host NAT redirects on, to let that redirected hop
+		// through Docker's FORWARD drop. Same parse as the NAT; never dialled.
+		"controlAPIForwards": "the port of the host redirect, never a dial target",
 	}
 
 	fset := token.NewFileSet()
