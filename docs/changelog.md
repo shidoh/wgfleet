@@ -5,6 +5,19 @@ What changed for operators in each wgfleet release — behaviour, manifest keys,
 Every release archive carries this page as `CHANGELOG.md`.
 New releases are announced, with the archives attached, in the Telegram channel [t.me/wgfleet](https://t.me/wgfleet).
 
+## Unreleased
+
+### Security
+
+- **mihomo v1.19.34** (was v1.19.33) on masters. A SOCKS request carrying a 254- or 255-byte domain name crashed the whole core, not just the connection, and the client VLESS bridge is a SOCKS listener — so a client could take a master's data plane down with one request. The parser no longer overflows (`parseSocksAddr`).
+
+### Changed
+
+- **Caddy 2.11.9** (was 2.10.2) on every node with `camouflage`. The 2.11 line hardens the site's HTTP front: request headers are capped at 16 KiB (larger ones get `431`), header field names with a dot are dropped, a request or response that makes no progress for a minute is aborted, and a `Host` with dot segments or slashes is refused with `400`. The static file server no longer produces colliding ETags, and certificates already issued are picked up from storage as they are. The other 2.11 breaking changes concern directives the site does not render (`client_auth`, FastCGI, `try_files`, `encode`, `map`). The agent recreates the `camouflage` container once after the upgrade; a pinned `fleet.camouflage.image` keeps its version.
+- **blocky 0.38.0** (was 0.36.0) on every node that runs the resolver. blocky retries its listen binds for a few seconds when an interface is not up yet, instead of exiting on the first failed bind; and under its default `parallel_best` strategy each racing upstream gets its own DNS message again — a losing one could rewrite the answer's EDNS data. The agent recreates the resolver container once after the upgrade; a pinned `dns.tag` keeps its version.
+- **mihomo v1.19.34** (was v1.19.33) on masters, besides the SOCKS fix above: bytes that arrive together with an HTTP proxy's `CONNECT` response are no longer lost, cached data is drained before an upstream is read, and the AmneziaWG option set is unchanged. A config reload still leaves the old WireGuard device running (mihomo #3255), so the agent's repair stays: it restarts mihomo on its next pass. The agent recreates mihomo and the namespace holder it runs in once after the upgrade — one short gap for clients, as with the previous image bump.
+- **Dependencies:** `golang.org/x/crypto` 0.60.0, `x/sys` 0.50.0, `x/term` 0.48.0, `modernc.org/sqlite` 1.64.0 and `go.yaml.in/yaml/v3` 3.0.6, with their transitive updates. `govulncheck` reports nothing.
+
 ## v0.3.7 — 2026-11-27
 
 !!! tip "What stands out in this release"

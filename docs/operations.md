@@ -853,6 +853,12 @@ pass (about every 30 s) and `apt-get install -y` fails with "Held packages were
 changed". `--allow-change-held-packages` moves both packages as one transaction
 and the agent re-pins the new version.
 
+The package is built for the **running** kernel and the **newest installed** one, and only
+where that kernel's headers are present; the builds for older kernels are dropped when the
+package is replaced. A node that later boots into an older kernel than those two has no module
+there. `dkms status` lists what is built; to add a kernel by hand,
+`dkms install amneziawg/1.0.0 -k <version>`.
+
 If the DKMS build itself fails, the reason is in
 `/var/lib/dkms/amneziawg/1.0.0/build/make.log`, usually the kernel. Ubuntu
 22.04's GA kernel is 5.15 and upstream builds have broken on pre-6.7 kernels.
