@@ -26,7 +26,18 @@ import (
 // DoT upstreams — two of the three defaults — pipeline queries over one connection
 // instead of dialing per query, a DoH response body is bounded to a DNS message,
 // and customDNS no longer fails record types it cannot answer.
-const DefaultBlockyImage = "spx01/blocky:v0.36.0"
+//
+// Bumped v0.36.0 -> v0.38.0. What we care about: blocky retries its startup
+// binds for a short grace period when the interface owning a listen address is
+// not up yet, instead of exiting on the first failed bind — behind the
+// net.ipv4.ip_nonlocal_bind the agent sets for the lifeline gateway, for the
+// cases it does not cover. And under the default upstream strategy
+// (parallel_best: two upstreams picked from the group race each query, we do
+// not override it) each upstream now packs its own DNS message, where a losing
+// one used to race the winner's and could rewrite the answer's EDNS RCODE. The
+// image still runs as uid 100 with group 0, and the config we mount read-only
+// is world-readable.
+const DefaultBlockyImage = "spx01/blocky:v0.38.0"
 
 // BlockyInput is everything needed to render the exit node's DNS-filter stack.
 type BlockyInput struct {
