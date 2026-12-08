@@ -6,8 +6,8 @@ name: release
 #   git push origin v0.1.0
 #
 # The annotated tag's message becomes the "Highlights" section at the top of the
-# release notes and the caption of the Telegram announcement; a lightweight tag
-# just gets the generated changelog.
+# release notes; a lightweight tag just gets the generated changelog. The
+# Telegram announcement carries only the version and a link to the changelog.
 #
 # Produces ONE self-contained tarball per architecture (linux/amd64 and
 # linux/arm64) — statically-linked controller + agent binaries, the installer,
