@@ -5,7 +5,22 @@ What changed for operators in each wgfleet release — behaviour, manifest keys,
 Every release archive carries this page as `CHANGELOG.md`.
 New releases are announced, with the archives attached, in the Telegram channel [t.me/wgfleet](https://t.me/wgfleet).
 
-## Unreleased
+## v0.3.8 — 2026-12-08
+
+!!! tip "What stands out in this release"
+
+    - **mihomo v1.19.34 on masters.** One SOCKS request with a 254- or 255-byte domain name no longer crashes a master's data plane.
+    - **The mihomo dashboard opens on the management overlay again** at `http://<mgmt_addr>:9090/ui/`.
+    - **Caddy 2.11.9 and blocky 0.38.0** on the nodes that run them.
+
+    Full detail and upgrade steps are in the entries below.
+
+### Read before upgrading
+
+!!! warning "Upgrade steps"
+
+    1. **Controller first, then every agent.** The wire contract stays at 16.
+    2. **Expect one-time restarts on the first pass:** mihomo and its namespace holder on every master (a short gap for clients), the `camouflage` container on nodes that run it, and the resolver container on nodes that run blocky.
 
 ### Security
 
