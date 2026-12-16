@@ -5,6 +5,7 @@
 /dist/
 /wgfleet-controller
 /wgfleet-agent
+/demo-fleet
 *.exe
 
 # Secrets — NEVER commit. WG private keys, CA keys, WARP creds, node identities.
