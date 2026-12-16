@@ -5,6 +5,18 @@ What changed for operators in each wgfleet release — behaviour, manifest keys,
 Every release archive carries this page as `CHANGELOG.md`.
 New releases are announced, with the archives attached, in the Telegram channel [t.me/wgfleet](https://t.me/wgfleet).
 
+## Unreleased
+
+### Security
+
+- **Built with Go 1.27.5** (was 1.27.4), with its security fixes to `net/http`, `encoding/json`, `mime` and `mime/multipart`. Upgrade the controller and every agent.
+- **`golang.org/x/net` 0.65.0** (was 0.63.0): a hostname with crafted internationalised labels no longer costs excessive CPU in IDNA processing (GO-2026-7051). The controller reaches that code when it downloads the ASN feed.
+
+### Changed
+
+- **mihomo v1.19.35** (was v1.19.34) on masters. The XHTTP client no longer reuses an expired connection and no longer panics at start when the system clock is wrong — a master's REALITY tunnel to an exit runs on it unless that exit uses `reverse`, where xray carries the tunnel and nothing changes; DIRECT UDP no longer loops into itself when source ports collide; in-flight DNS lookups are dropped when connections are reset; domains are lower-cased before rule matching, so a rule now matches a name whatever its case. The release only adds options; every key wgfleet renders, the AmneziaWG set included, reads as before. A config reload still leaves the old WireGuard device running (mihomo #3255), so the agent's repair stays. The agent recreates mihomo and its namespace holder once after the upgrade — one short gap for clients.
+- **Dependencies:** `golang.org/x/crypto` 0.62.0, `x/sys` 0.51.0, `x/term` 0.49.0, `x/text` 0.45.0 and `google.golang.org/grpc` 1.86.0. `govulncheck` reports nothing.
+
 ## v0.3.8 — 2026-12-08
 
 !!! tip "What stands out in this release"
