@@ -68,7 +68,17 @@ const (
 	// included. The stale WireGuard device after a config reload (#3255) is NOT
 	// fixed here, so the agent's restart on "leaked AmneziaWG device(s) detected"
 	// stays.
-	DefaultMihomoImage = "metacubex/mihomo:v1.19.34"
+	//
+	// Bumped 1.19.34 → 1.19.35 (2026-12-12): the XHTTP client no longer reuses an
+	// expired connection and no longer panics at start when the system clock is
+	// wrong — it carries a forward (not `reverse`) REALITY tunnel to an exit; a
+	// reverse tunnel's XHTTP runs in xray, untouched by this bump; DIRECT UDP no longer
+	// loops into itself on a source-port collision; in-flight DNS lookups are
+	// dropped on a connection reset; domains are lower-cased before rule matching.
+	// Only new options were added (XHTTP stream receive window, fake-ip
+	// mapping off); the AmneziaWG option set is unchanged. #3255 is still open,
+	// so the agent's restart on a leaked device stays.
+	DefaultMihomoImage = "metacubex/mihomo:v1.19.35"
 	// NetnsHolderSleep is what the namespace holder runs. A shell loop rather than
 	// `sleep infinity`, because the holder now runs the mihomo image (see
 	// netnsHolderImage) and BusyBox's sleep in some builds takes only an integer.
