@@ -388,11 +388,11 @@ spec:
     # the load balancer for weeks with the master agent's journal as the only
     # record.
     - alert: WgfleetExitOutOfRotation
-      # Two health criteria write mihomo's alive flag: its own group check (one
-      # lightweight URL) and the master agent's multi-destination probe. When this
-      # fires, wgfleet_agent_exit_held_out{exit=...} says which one did it — 1 means
-      # our stricter probe took the exit out, i.e. it could not reach enough
-      # independent destinations, the censored-but-"healthy" signature.
+      # Two judges, either of which stops new connections. exit_held_out == 1: the
+      # master agent's multi-destination probe kept failing through the exit and the
+      # agent pointed its share at other exits — the censored-but-"healthy" signature.
+      # Such an exit usually still answers the one lightweight URL of mihomo's own
+      # check, so alive alone does not show it. alive == 0: that own check fails.
       # Scoped to the tier that actually carries traffic. A dual-transport exit
       # renders BOTH an AWG and a "<exit>-reality" proxy, but only one of them is in
       # a group — the other is configured, routed through by nobody, and never
@@ -406,16 +406,19 @@ spec:
       # the master AGENT scrape while the gated series comes from the CONTROLLER, so
       # if the agent stops being scraped these go quiet — WgfleetAgentScrapeDown is
       # what covers that.
-      expr: wgfleet_exit_tunnel_alive == 0 and on(node, exit) wgfleet_agent_exit_held_out
+      expr: max by (node, exit) (wgfleet_agent_exit_held_out == 1
+        or on(node, exit) (wgfleet_exit_tunnel_alive == 0 and on(node, exit) wgfleet_agent_exit_held_out))
       for: 5m
       labels:
         severity: warning
         service: wgfleet
       annotations:
-        summary: Exit {{ $labels.exit }} is out of the load balancer on {{ $labels.node }}
-        description: mihomo on {{ $labels.node }} has {{ $labels.exit }} marked down, so wg-best is
-          not routing client traffic to it. Check wgfleet_agent_exit_held_out{exit="{{ $labels.exit }}"}
-          to tell our multi-destination verdict from mihomo's own check.
+        summary: Master {{ $labels.node }} sends no new connections through exit {{ $labels.exit }}
+        description: New connections go to the other exits; those already open through {{ $labels.exit }}
+          stay on it. wgfleet_agent_exit_held_out{exit="{{ $labels.exit }}"} 1 means the master's
+          multi-destination probe failed several times in a row; the exit returns after at least
+          10 minutes and four good probes. 0 means mihomo's own check fails; the exit returns when
+          the next check passes.
     - alert: WgfleetAWGExitNotHeard
       # Exit-initiated AWG flow (transports.awg.exit_initiated): the master answers
       # such an exit only after hearing it knock on its pinned port, and the gate is
@@ -440,14 +443,17 @@ spec:
       # tier at all (the held-out family has one series per active-tier exit), so a
       # controller or agent that does not yet export these series stays silent
       # instead of paging on an empty selector; the first `unless` drops the
-      # masters that still have a live exit, the last two silence the rule while the
+      # masters that still have a working exit (alive, not held out, not failing the
+      # agent's probe), the last two silence the rule while the
       # controller's own store is down or no controller answers its scrape. The
       # held-out side comes from the agents and the liveness side from the
       # controller, so without that last guard an unreachable controller pages
       # this for every healthy master (WgfleetControllerDown pages for it instead).
       # WgfleetNoReadyExit covers the same outage from the node-state side.
       expr: (count by (node) (wgfleet_agent_exit_held_out) > 0)
-        unless on(node) (count by (node) (wgfleet_exit_tunnel_alive == 1 and on(node, exit) wgfleet_agent_exit_held_out) > 0)
+        unless on(node) (count by (node) (wgfleet_exit_tunnel_alive == 1
+          and on(node, exit) wgfleet_agent_exit_held_out == 0
+          unless on(node, exit) wgfleet_agent_exit_probe_usable == 0) > 0)
         unless on() (wgfleet_controller_store_up == 0)
         unless on() (max(up{job="wgfleet",component="controller"}) == 0)
       for: 2m
@@ -455,9 +461,28 @@ spec:
         severity: critical
         service: wgfleet
       annotations:
-        summary: No exit left in the load balancer of master {{ $labels.node }}
-        description: Every master↔exit tunnel of {{ $labels.node }} is marked down. Its clients have
-          nothing to egress through even though the exits themselves may be Ready.
+        summary: No working exit on master {{ $labels.node }}
+        description: Every exit of the tier that carries traffic on {{ $labels.node }} fails mihomo's
+          check or the master's multi-destination probe, or is out of rotation. When no exit works
+          none is taken out, so clients are still sent through them and most sites do not open.
+          The exits themselves may be Ready.
+    - alert: WgfleetExitFailingInRotation
+      # The other side of WgfleetExitOutOfRotation: the probe fails and the exit is NOT
+      # taken out, so clients are still sent through it. That is right for a few passes
+      # and when there is nobody better, and wrong when the master cannot apply its
+      # decision. An exit that fails and passes in turn does not fire this.
+      expr: wgfleet_agent_exit_probe_usable == 0 unless on(node, exit) wgfleet_agent_exit_held_out == 1
+      for: 15m
+      labels:
+        severity: warning
+        service: wgfleet
+      annotations:
+        summary: Master {{ $labels.node }} still sends clients through failing exit {{ $labels.exit }}
+        description: For 15 minutes the master's multi-destination probe has reached too few destinations
+          through {{ $labels.exit }}, and new connections still go through it. On {{ $labels.node }},
+          wgfleet_agent_exit_selection_failed 1 means mihomo did not accept the change or an override
+          replaced proxy-groups; wgfleet_agent_exit_probe_no_witness 1 means no exit does clearly better,
+          so look at the master's uplink first. Both 0 means no other exit in rotation works.
     - alert: WgfleetExitTunnelHealthStale
       # mihomo's alive flag is STICKY: it holds whatever the last probe wrote. A
       # master that stopped probing therefore reports every tunnel confidently alive
@@ -502,8 +527,8 @@ spec:
         service: wgfleet
       annotations:
         summary: The standby exit tier on {{ $labels.node }} has no usable member
-        description: The warm probe found no reachable exit in the INACTIVE tier. A failover right
-          now would land every client on a tier that cannot reach the internet.
+        description: The warm probe found no reachable exit in the reserve tier. If the primary tier
+          fails now, the master has nowhere to move clients.
     - alert: WgfleetStandbyTierMemberUnusable
       # The tally next to this (standby_tier_usable/total) only fires when the LAST
       # reserve member dies, so one dead member hides inside "2 of 3 usable" and
@@ -565,20 +590,21 @@ spec:
           That master cannot reach this exit over REALITY; other masters may still. Check the
           portal on the master (reality-portal check) and wgfleet_agent_reality_bridge_kills_total.
     - alert: WgfleetExitFlapping
-      # A hold-out of three minutes starts and ends between the 5 m that
-      # WgfleetExitOutOfRotation waits, and the exit_held_out gauge misses it
-      # between scrapes, so a master can keep dropping one exit out of the load
-      # balancer with the console the only place it shows. The counter
-      # sees every hold-out; two in six hours on one exit is already a pattern.
+      # WgfleetExitOutOfRotation resolves whenever the exit returns, so an exit that
+      # keeps failing reads as a row of separate, finished incidents. The counter
+      # sees every hold-out; two in six hours on one exit is already a pattern. An exit
+      # that is out while the agent restarts counts once more.
       expr: increase(wgfleet_agent_exit_holdouts_total[6h]) >= 2
       labels:
         severity: warning
         service: wgfleet
       annotations:
         summary: 'Master {{ $labels.node }} took exit {{ $labels.exit }} out of rotation {{ $value | humanize }} times in 6h'
-        description: Each time the master's multi-destination probe found the tunnel to {{ $labels.exit }}
-          dead, clients through it stalled until it came back. Look at the path from this master to the
-          exit — for an exit-initiated REALITY exit, wgfleet_agent_reality_bridge_kills_total.
+        description: Each time the master's multi-destination probe failed through {{ $labels.exit }}
+          several times in a row, and its new connections went to other exits until it recovered.
+          Its clients had about a minute of failing sites, then another address. Look at the path
+          from this master to the exit — for an exit-initiated REALITY exit,
+          wgfleet_agent_reality_bridge_kills_total.
     - alert: WgfleetRealityBridgeUnstable
       # The bridge's watchdog kills a socket that received nothing for 30 s and the
       # exit redials, so WgfleetRealityBridgeDown never fires — but every kill is

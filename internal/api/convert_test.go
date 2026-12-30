@@ -435,6 +435,7 @@ func TestStatusExitHealthCarriesTheMastersHeldOutVerdict(t *testing.T) {
 		ExitHealth: []domain.ExitTunnelHealth{
 			{Name: "vn1", Alive: false, HeldOut: true, Reachable: 0, Probed: 4, HeldSince: since},
 			{Name: "vn2", Alive: true, Selected: true, Reachable: 4, Probed: 4},
+			{Name: "vn3", Alive: true, Selected: true, Reachable: 1, Probed: 4, ProbeFailed: true},
 		},
 	}
 	out := StatusFromProto("master-xa-1", StatusToProto(in))
@@ -445,6 +446,9 @@ func TestStatusExitHealthCarriesTheMastersHeldOutVerdict(t *testing.T) {
 	vn2 := out.ExitHealth[1]
 	if vn2.HeldOut || !vn2.HeldSince.IsZero() || vn2.Probed != 4 {
 		t.Fatalf("a carrying exit must round-trip with no hold: %+v", vn2)
+	}
+	if vn3 := out.ExitHealth[2]; !vn3.ProbeFailed || vn3.HeldOut || vn2.ProbeFailed {
+		t.Fatalf("a failing exit that still carries traffic must stay one: %+v", vn3)
 	}
 }
 

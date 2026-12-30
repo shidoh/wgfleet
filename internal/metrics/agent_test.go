@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -50,11 +51,10 @@ func TestTierMetricsAreMasterOnly(t *testing.T) {
 		m := NewAgentMetrics(reg, "master-xa-1", domain.RoleMaster, time.Unix(1_700_000_000, 0))
 		m.ObserveTier(false, map[string]bool{"vn0": false, "vn1": true, "vn2": false}, 3, 3)
 
-		// This is the series that shows the held-out fix doing its job: vn1 is out of
-		// the load balancer because OUR multi-destination verdict put it there, which
-		// nothing else in the system records.
+		// vn1 gets no new connections because OUR multi-destination probe kept failing
+		// through it, which nothing else in the system records.
 		wantHeld := `
-# HELP wgfleet_agent_exit_held_out 1 while the master's multi-destination probe is holding this exit out of the wg-best rotation, else 0. Master nodes only.
+# HELP wgfleet_agent_exit_held_out 1 while the master sends new connections of this exit to other exits because its multi-destination probe kept failing, as mihomo itself reports it; else 0. Exits of the active tier only. Connections that were already open stay on the exit. Master nodes only.
 # TYPE wgfleet_agent_exit_held_out gauge
 wgfleet_agent_exit_held_out{exit="vn0",node="master-xa-1",role="master"} 0
 wgfleet_agent_exit_held_out{exit="vn1",node="master-xa-1",role="master"} 1
@@ -78,9 +78,13 @@ wgfleet_agent_reserve_tier_active{node="master-xa-1",role="master"} 0
 		reg := prometheus.NewRegistry()
 		m := NewAgentMetrics(reg, "exit-de-1", domain.RoleExit, time.Unix(1_700_000_000, 0))
 		m.ObserveTier(true, map[string]bool{"vn0": true}, 1, 1) // must be a safe no-op
+		m.ObserveExitGate(map[string]bool{"vn0": true}, true, true)
 
 		for _, name := range []string{
 			"wgfleet_agent_exit_held_out",
+			"wgfleet_agent_exit_probe_usable",
+			"wgfleet_agent_exit_selection_failed",
+			"wgfleet_agent_exit_probe_no_witness",
 			"wgfleet_agent_reserve_tier_active",
 			"wgfleet_agent_standby_tier_usable",
 			"wgfleet_agent_standby_tier_total",
@@ -102,7 +106,7 @@ func TestTierMetricsDropExitsThatLeftTheTier(t *testing.T) {
 	m.ObserveTier(false, map[string]bool{"vn0": false}, 3, 3)
 
 	want := `
-# HELP wgfleet_agent_exit_held_out 1 while the master's multi-destination probe is holding this exit out of the wg-best rotation, else 0. Master nodes only.
+# HELP wgfleet_agent_exit_held_out 1 while the master sends new connections of this exit to other exits because its multi-destination probe kept failing, as mihomo itself reports it; else 0. Exits of the active tier only. Connections that were already open stay on the exit. Master nodes only.
 # TYPE wgfleet_agent_exit_held_out gauge
 wgfleet_agent_exit_held_out{exit="vn0",node="master-xa-1",role="master"} 0
 `
@@ -410,13 +414,45 @@ func TestExitHoldoutsAreCountedOnEachEntry(t *testing.T) {
 	m.ObserveTier(false, map[string]bool{"vn0": true, "vn1": false}, 3, 3)  // out again: 3
 
 	want := `
-# HELP wgfleet_agent_exit_holdouts_total Times the master's multi-destination probe took this exit out of the wg-best rotation. Counts hold-outs too short for a scrape of exit_held_out to see. Master nodes only.
+# HELP wgfleet_agent_exit_holdouts_total Times the master took this exit out of rotation (see exit_held_out). An exit that was out when the agent started counts once more. Master nodes only.
 # TYPE wgfleet_agent_exit_holdouts_total counter
 wgfleet_agent_exit_holdouts_total{exit="vn0",node="master-xa-1",role="master"} 3
 wgfleet_agent_exit_holdouts_total{exit="vn1",node="master-xa-1",role="master"} 0
 `
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(want), "wgfleet_agent_exit_holdouts_total"); err != nil {
 		t.Error(err)
+	}
+}
+
+// The probe result and the exclusion are two facts: exit-de-2 fails and still carries
+// traffic, which is the case nobody may have to guess.
+func TestExitGateMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewAgentMetrics(reg, "master-1", domain.RoleMaster, time.Unix(1_700_000_000, 0))
+	m.ObserveExitGate(map[string]bool{"exit-de-1": true, "exit-de-2": false, "exit-de-3": true}, true, false)
+	m.ObserveExitGate(map[string]bool{"exit-de-1": true, "exit-de-2": false}, true, false) // exit-de-3 left the tier
+	got := map[string]float64{}
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		for _, s := range mf.GetMetric() {
+			key := strings.TrimPrefix(mf.GetName(), "wgfleet_agent_")
+			for _, l := range s.GetLabel() {
+				if l.GetName() == "exit" {
+					key += "/" + l.GetValue()
+				}
+			}
+			if strings.HasPrefix(key, "exit_probe") || strings.HasPrefix(key, "exit_selection") {
+				got[key] = s.GetGauge().GetValue()
+			}
+		}
+	}
+	want := map[string]float64{"exit_probe_usable/exit-de-1": 1, "exit_probe_usable/exit-de-2": 0,
+		"exit_selection_failed": 1, "exit_probe_no_witness": 0}
+	if !maps.Equal(got, want) {
+		t.Errorf("series = %v, want %v", got, want)
 	}
 }
 

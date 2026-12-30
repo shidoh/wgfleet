@@ -53,18 +53,18 @@ Why an exit is not carrying — the badge on its card and on its node page:
 
 | Badge | Means |
 |---|---|
-| **out of rotation `12m` · probes `0/3`** | The master's own multi-destination probe judged this tunnel unusable and pulled the exit out of the load balancer `12m` ago; the last pass reached 0 of the 3 destinations it sampled. The first exit a pass samples is asked twice before it is pulled out; a pass that answers on the second ask logs `exit failed one probe and answered the re-ask` and keeps the exit. |
-| **check failed · paused** | Shown in **CARRYING**, not under NOT CARRYING: a member of the carrying tier whose last load-balancer health check failed. It carries no traffic until the next check passes, so its link stops animating, but it has not left the tier. Several failed probes in a row turn this into **out of rotation**. |
+| **out of rotation `12m` · probes `0/3`** | The master's own multi-destination probe failed through this exit several times in a row, and since `12m` ago new connections go to the other exits. Connections that were already open stay on it. The last pass reached 0 of the 3 destinations it tried. See [Taking one exit out of rotation](#taking-one-exit-out-of-rotation). |
+| **probe failing · still in use · probes `1/4`** | Shown in **CARRYING**: the last probe through this exit reached too few destinations, and new connections still go through it. It leaves the rotation if this goes on, unless no other exit works. |
+| **check failed · paused** | Shown in **CARRYING**, not under NOT CARRYING: a member of the carrying tier whose last load-balancer health check failed. It carries no traffic until the next check passes, so its link stops animating, but it has not left the tier. |
 | **no usable path · probes `0/3`** | A member of the idle reserve tier the last warm probe could not reach the internet through. It carries nothing today, so this is not an outage. While every reserve exit is like this the master does not fail over: that would restore nothing. |
-| no badge | Nobody judged this exit: it is carrying, or it sits behind the member the reserve scan stopped at. Absent evidence, not evidence of health. |
+| no badge | Nothing found against this exit: it passes the probe, or there is no recent result (a master with one exit and no reserve does not probe it). |
 
 **Ready** next to **out of rotation** is not a contradiction: the state pill reports
 the node's own self-checks, the badge reports the master's ability to route through
 it. The same verdicts are exported as `wgfleet_agent_exit_held_out` and
 `wgfleet_agent_standby_tier_member_usable`, with alerts in the archive's
-`monitoring/`. A hold-out shorter than a scrape interval shows only in
-`wgfleet_agent_exit_holdouts_total` (one per hold-out); `WgfleetExitFlapping` fires at
-two in 6 h.
+`monitoring/`. `wgfleet_agent_exit_holdouts_total` counts the hold-outs;
+`WgfleetExitFlapping` fires at two in 6 h.
 
 Actions are confirmed POSTs with CSRF and same-origin checks.
 
@@ -706,6 +706,28 @@ port. Missing host metrics are alarmed on the scrape target (30 m), not by the
 node's own state — a node the agent cannot reach at all is exactly the case its
 own report cannot cover.
 
+## Taking one exit out of rotation
+
+A master with two or more exits in the tier that carries traffic probes each of them every pass (30 s), with or without `reserve_exits`. A probe tries four independent destinations; fewer than two reached is a failure. An exit that keeps failing gets no new connections until it recovers. mihomo is not reloaded: the master points the exit's share at other exits through mihomo's API, so sites that go through the other exits stay where they are.
+
+| Step | Rule |
+|---|---|
+| Out | Three failed passes in a row. Ten if more than half of the tier would then be out (tiers of three and more). |
+| A pass counts only if | another exit reached at least three destinations in it. Otherwise the fault may be the master's uplink, and nothing changes. |
+| Never | the last exit in rotation that works. When every exit fails none is taken out, and only the tier switch below can help. |
+| Clients | New connections go to one or two other exits, from another address. Open connections stay on the failing exit until they close. |
+| Back | After a hold of 10 minutes, doubled for every exclusion of this exit in the last 6 hours (60 at most), and four good passes in a row. At once if no exit in rotation has worked for two passes. |
+
+The other exits take over the load, so a tier should be able to carry its clients with one exit missing. If it cannot, the next exit overloads and fails the probe as well.
+
+The probe fetches small pages. An exit that passes them and stalls on large transfers stays in rotation.
+
+**Restarts.** mihomo keeps the choice across its own restarts. A restarted agent reads it back from mihomo: an exit that was out stays out for a new hold of 10 minutes.
+
+**Overrides.** The mechanism lives in the groups named `wg-slot:<exit>:<n>` under `wg-best`. An override that replaces `proxy-groups` removes them, and then no exit can be taken out. The master says so in the journal and in `wgfleet_agent_exit_selection_failed`; `WgfleetExitFailingInRotation` fires while clients still go through a failing exit.
+
+Agent journal: `exit failed the probe` and `exit passes the probe again` (a result, not a change of traffic), `exit failed one probe and answered the re-ask`, `exit taken out of rotation` (with the exits that took over and the end of the hold), `exit returned to rotation`, `putting a held-out exit back into rotation`, `exit was out of rotation before the agent restarted`.
+
 ## Failover to the reserve exits
 
 A master with `reserve_exits` probes its exits every pass (30 s) and moves clients between the two tiers on its own. Each move reloads mihomo.
@@ -716,7 +738,7 @@ A master with `reserve_exits` probes its exits every pass (30 s) and moves clien
 | Reserve → primary | Four passes in a row found a usable primary exit, and the reserve has carried traffic for the hold: 10 minutes. |
 | Reserve → primary, no hold | As above, but two passes in a row found no usable reserve exit. |
 
-Two passes is the minimum: a dead exit takes 6 s to answer and a pass probes for at most 20 s, so a tier of many dead exits takes longer to judge.
+Two passes is the minimum: a dead exit takes 6 s to answer, a pass probes four exits at a time and for at most 20 s, so a tier of more than eight or so dead exits takes longer to judge.
 
 When the primary fails again within an hour of a return, the next hold doubles: 20, 40, then 60 minutes at most. A primary that carries traffic for an hour brings it back to 10.
 
@@ -1167,7 +1189,7 @@ Then make REALITY active from the exit's node page and watch the checks below.
 |---|---|---|
 | Alert `WgfleetRealityBridgeDown` for one master | that master: `docker logs xray-portal --tail 50`, health check `reality-portal` | portal down: the agent restarts it within one pass. Portal up, no connection: TCP from the exit to the portal port is blocked |
 | `reality_bridge_kills_total` grows, alert `WgfleetRealityBridgeUnstable` | exit agent journal: `bridge watchdog: killed a silent socket`; the same exit's kills to the other masters | one-way freezes on that path; the bridge redials each time. Steady growth: switch the exit's active transport to AWG |
-| Console flickers **out of rotation `3m` · probes `4/4`**, alert `WgfleetExitFlapping` | `wgfleet_agent_exit_holdouts_total{exit}` per master; for a REALITY exit `reality_bridge_kills_total` | one master only: that master's path to the exit. Every master: the exit |
+| Console shows **out of rotation** again and again for one exit, alert `WgfleetExitFlapping` | `wgfleet_agent_exit_holdouts_total{exit}` per master; for a REALITY exit `reality_bridge_kills_total` | one master only: that master's path to the exit. Every master: the exit |
 | Exit health check `reality-bridge` failing | exit: `docker logs xray --tail 50` | no master reachable; switch the exit's active transport to AWG |
 | Master journal: `portal watchdog: killed a silent socket` | — | a bridge stopped acknowledging (path cut, exit restarted); it reconnects on a new flow. Frequent: look at the path between that exit and the master |
 | Master health check `reality-portal` failing at boot | master agent journal: `SOCKS address … is not on this host yet` | wait for the namespace link; the agent starts the portal on the next pass |

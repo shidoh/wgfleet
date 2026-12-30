@@ -24,7 +24,7 @@ func (s *TierSelector) failOver(reserve []string) {
 
 // failBack returns clients to a recovered primary once the hold has passed, or at
 // once when the reserve they are on is dead.
-func (s *TierSelector) failBack(reserve []string) {
+func (s *TierSelector) failBack() {
 	why := "primary tier recovered"
 	if s.reserveFail >= s.failStreak {
 		why = "reserve tier unusable, primary tier usable"
@@ -34,11 +34,6 @@ func (s *TierSelector) failBack(reserve []string) {
 				"since_last_flip", held.Truncate(time.Second), "hold", s.returnHold())
 		}
 		return
-	}
-	// The reserve leaves the rotation, so there is nothing left to hold its members
-	// out of; the evidence about them stays in samples.
-	for _, m := range reserve {
-		delete(s.heldOut, m)
 	}
 	s.flip(false, why)
 }

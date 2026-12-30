@@ -1676,6 +1676,33 @@ func TestTopologyFlagsAReserveExitTheWarmProbeCouldNotReachThrough(t *testing.T)
 	}
 }
 
+// An exit of the carrying tier that fails the probe but is still in use must not be
+// filed under either neighbour: it is not out of rotation, and it is not a reserve exit
+// that carries nothing. Clients go through it right now.
+func TestTopologyShowsAFailingExitThatStillCarries(t *testing.T) {
+	h, st := newTestHandler(t, nil)
+	seed(t, st, domain.Node{ID: "master-1", Name: "master-1", Role: domain.RoleMaster, State: domain.StateReady})
+	seed(t, st, domain.Node{ID: "exit-de-1", Name: "exit-de-1", Role: domain.RoleExit, State: domain.StateReady})
+	for reachable, probes := range map[int]string{0: "probes 0/4", 1: "probes 1/4"} {
+		_ = st.RecordStatus(context.Background(), domain.NodeStatus{
+			NodeID: "master-1", State: domain.StateReady,
+			ExitHealth: []domain.ExitTunnelHealth{
+				{Name: "exit-de-1", Alive: true, Selected: true, InRotation: true, Delay: 40 * time.Millisecond,
+					Reachable: reachable, Probed: 4, ProbeFailed: true},
+			},
+		})
+		_, body := get(t, h, "/")
+		if !strings.Contains(body, "still in use") || !strings.Contains(body, probes) {
+			t.Errorf("reached %d: the panel must say that a failing exit is still in use", reachable)
+		}
+		for _, wrong := range []string{"</span>no usable path", "</span>out of rotation", ">NOT CARRYING<"} {
+			if strings.Contains(body, wrong) {
+				t.Errorf("reached %d: the panel claims %q about an exit clients go through", reachable, wrong)
+			}
+		}
+	}
+}
+
 // TestSubscriptionRouteIsGone guards the removal of the v2rayTun /sub endpoint
 // (Task 9): it is no longer auth-exempt, and an authenticated GET does not serve —
 // the mihomo device subscription (Devices) replaces it.

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/shidoh/wgfleet/internal/agent/reconcile"
@@ -107,8 +108,10 @@ func (p mihomoPlanner) tunnelKey(tunnel string) (string, error) {
 // That distinction is the whole point. `GET /proxies/{name}/delay` stores
 // `alive = (err == nil)` for every call, so a cancelled probe is a write: it marks
 // an exit dead in mihomo while the agent — reading a transport error — correctly
-// treats the sample as untrustworthy and says nothing. The exit leaves wg-best with
-// no verdict, no log and no metric behind it.
+// treats the sample as untrustworthy and says nothing. The only exit of a tier is a
+// member of wg-best itself and would lose its traffic with no verdict, no log and no
+// metric behind it; behind slots (mihomo.SlotNames) the write reaches only the status
+// this fleet reports.
 //
 // The FIRST member is always attempted, whatever the budget: a phase budget set too
 // small is a misconfiguration, and silently probing nobody would turn it into a
@@ -120,14 +123,15 @@ func (p mihomoPlanner) tunnelKey(tunnel string) (string, error) {
 // budget — i.e. only under the misconfiguration above, never with the real values.
 //
 // The returned probe is stateful (it remembers whether it has attempted anyone) and
-// belongs to one pass; a reconcile pass is single-threaded, so it needs no locking.
+// belongs to one pass. It is safe to call from several goroutines: members probed at
+// once each ask for a whole attempt before the same deadline.
 func budgetedProbe(
 	ctx context.Context,
 	deadline time.Time,
 	attempt time.Duration,
 	run func(context.Context, string) (int, int, error),
 ) func(context.Context, string) (int, int, error) {
-	attempted := false
+	var attempted atomic.Bool
 	// The caller's ctx is deliberately ignored: threading the phase deadline into the
 	// probe is exactly the mid-flight cancellation this exists to prevent. Cancellation
 	// that MUST propagate — the agent shutting down — rides on ctx, captured here.
@@ -137,10 +141,9 @@ func budgetedProbe(
 	// If that ever becomes a real need, the honest fix is to honour it only where it
 	// cannot outlive `attempt`, never to hand it straight to the delay test.
 	return func(_ context.Context, name string) (int, int, error) {
-		if attempted && time.Until(deadline) < attempt {
+		if attempted.Swap(true) && time.Until(deadline) < attempt {
 			return 0, 0, fmt.Errorf("%w: probing phase out of budget before %q", mihomo.ErrUnreachable, name)
 		}
-		attempted = true
 		probeCtx, cancel := context.WithTimeout(ctx, attempt)
 		defer cancel()
 		return run(probeCtx, name)

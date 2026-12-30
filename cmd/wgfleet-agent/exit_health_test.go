@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"testing"
 	"time"
 
@@ -48,9 +49,12 @@ func TestExitHealthCarriesTheTierVerdict(t *testing.T) {
 	}
 	since := time.Unix(1757583219, 0).UTC()
 	verdicts := map[string]master.ExitVerdict{
-		"vn1": {HeldOut: true, Reachable: 0, Probed: 4, Since: since},
+		"vn1": {HeldOut: true, Failing: true, Reachable: 0, Probed: 4, Since: since},
 		"vn2": {HeldOut: false, Reachable: 4, Probed: 4},
+		"vn3": {Failing: true, Reachable: 1, Probed: 4},
+		"vn4": {},
 	}
+	health = append(health, domain.ExitTunnelHealth{Name: "vn3", Alive: true, Selected: true})
 
 	got := withTierVerdicts(health, verdicts)
 
@@ -64,5 +68,12 @@ func TestExitHealthCarriesTheTierVerdict(t *testing.T) {
 	// and inventing one ("not held out") would read as a judgement nobody took.
 	if got[2].HeldOut || got[2].Probed != 0 {
 		t.Errorf("an unjudged exit must stay unjudged: %+v", got[2])
+	}
+	if !got[3].ProbeFailed || got[3].HeldOut || got[1].ProbeFailed {
+		t.Errorf("vn3 fails the probe and still carries traffic: %+v", got[3])
+	}
+	// The metric leaves out the exit nobody asked.
+	if m := exitProbeHealth(verdicts); !maps.Equal(m, map[string]bool{"vn1": false, "vn2": true, "vn3": false}) {
+		t.Errorf("probe results for the metric = %v", m)
 	}
 }

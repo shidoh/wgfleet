@@ -261,13 +261,17 @@ refresh (`as_blacklist_feed`):
 | `wgfleet_controller_ca_expiry_timestamp_seconds` | — | unix time the fleet CA expires. Every node certificate chains to it, so its lapse cannot be repaired over the control plane |
 | `wgfleet_controller_config_drift` | — | 1 when the manifest on disk differs from the one the controller loaded, 0 when they match, **absent when it cannot be read** — which is what `WgfleetConfigUnreadable` watches |
 | `wgfleet_agent_transport_active` | `transport` | which master↔exit transport this exit is serving (exit-only) |
-| `wgfleet_agent_exit_held_out` | `exit` | 1 while the master's multi-destination probe holds this exit out of wg-best (master-only). The CAUSE behind `wgfleet_exit_tunnel_alive == 0` |
+| `wgfleet_agent_exit_held_out` | `exit` | 1 while the exit is out of rotation: the master's multi-destination probe kept failing, and new connections go to other exits instead (master-only, active tier only). Read back from mihomo, so 1 means it is in effect. Independent of `wgfleet_exit_tunnel_alive`, which can be 1 at the same time |
+| `wgfleet_agent_exit_holdouts_total` | `exit` | times the exit was taken out of rotation; one that was out when the agent started counts once more (master-only) |
+| `wgfleet_agent_exit_probe_usable` | `exit` | 1 when the last multi-destination probe through this exit of the active tier reached enough destinations, 0 when it did not (master-only). 0 with `exit_held_out` 0 means clients are **still sent through it**. **Absent means no result from the last 5 minutes**, or a tier of one exit and no reserve, which is not probed |
+| `wgfleet_agent_exit_selection_failed` | — | 1 while mihomo does not route the way the master wants: it did not accept the change, or an override replaced `proxy-groups` (master-only) |
+| `wgfleet_agent_exit_probe_no_witness` | — | 1 when exits failed the last probe and none reached at least three destinations, so nothing tells a bad exit from a bad uplink and nobody was judged (master-only) |
 | `wgfleet_agent_awg_pin_armed` | `exit` | 1 when the master answers this exit's AmneziaWG tunnel only from its pinned port and only after hearing the exit (`transports.awg.exit_initiated`). Master-only |
 | `wgfleet_agent_awg_exit_heard` | `exit` | 1 while the exit's knocks on its pinned master port keep it in the gate's heard set, 0 when armed and silent. Master-only |
 | `wgfleet_agent_awg_exit_heard_age_seconds` | `exit` | seconds since the exit's last knock; absent while not heard. Master-only |
 | `wgfleet_agent_awg_gate_drops_total` | `exit` | packets the master's gate held back from a new flow because the exit had not knocked yet. Master-only |
 | `wgfleet_agent_reserve_tier_active` | — | 1 when wg-best routes to the second-choice (reserve) exit tier instead of the primary one (master-only) |
-| `wgfleet_agent_standby_tier_usable` / `_total` | — | members of the idle reserve tier the last warm probe found usable, out of those with a result under 5 minutes old (master-only). Both are 0 while the reserve carries traffic: `exit_held_out` covers it then |
+| `wgfleet_agent_standby_tier_usable` / `_total` | — | members of the idle reserve tier the last warm probe found usable, out of those with a result under 5 minutes old (master-only). Both are 0 while the reserve carries traffic: `exit_probe_usable` covers it then |
 | `wgfleet_agent_standby_tier_member_usable` | `exit` | 1 when the last warm probe reached the internet through this member of the INACTIVE tier, 0 when it did not (master-only). The tally above cannot be acted on — one dead reserve exit hides inside "2 of 3"; this names it. **Absent means never sampled** |
 | `wgfleet_agent_standby_transport_usable` | `exit,transport` | 1 when this exit's INACTIVE transport — the one an operator would switch it onto — reached the internet on the last probe, 0 when it did not (master-only). **Absent means never measured**, which is not the same as healthy |
 | `wgfleet_agent_reality_bridge_connected` | `master` | 1 when the exit's REALITY bridge holds a connection to this master's portal, 0 when it holds none (exit-only, exit-initiated REALITY). **Absent outside the mode** |
@@ -303,11 +307,11 @@ They are userspace mihomo proxies, not kernel WireGuard, so no `wgfleet_wg_*` se
 covers them. Without this family an exit can drop out of the load balancer for weeks
 with the master agent's journal as the sole record.
 
-Read it together with `wgfleet_agent_exit_held_out`. Two health criteria write
-mihomo's alive flag: mihomo's own group check (one lightweight URL, every interval)
-and the master agent's multi-destination probe (four independent destinations, which
-is what catches a censored-but-"healthy" exit). `alive` shows the effect; the
-held-out gauge says which criterion caused it.
+Read it together with `wgfleet_agent_exit_held_out`. Two judges can stop new
+connections through an exit. `alive` is mihomo's own check: one lightweight URL, every
+interval. The held-out gauge is the master agent's multi-destination probe: four
+independent destinations, which is what catches a censored-but-"healthy" exit. That
+exit often has `alive` 1 and `exit_held_out` 1 together, so watch both.
 
 Two different "standby" ideas live next to each other, and mixing them up costs an
 outage. `standby_tier_*` is about a whole TIER of exits the master fails over to on
@@ -323,7 +327,7 @@ measurement.
 
 ## 4. Alerts
 
-**Do not hand-write these.** `vmrule.yaml` / `prometheusrule.yaml` ship 60 alerts,
+**Do not hand-write these.** `vmrule.yaml` / `prometheusrule.yaml` ship 64 alerts,
 already applied by step 2 above. Earlier revisions of this file printed two of them
 as a snippet to paste; the copies drifted from the shipped rules (different group
 name, different `for`, a different expression on one), so pasting produced a second,
@@ -352,6 +356,7 @@ What ships, by severity:
 | `WgfleetAgentVersionSkew` | warning |
 | `WgfleetConfigDrift` | warning |
 | `WgfleetExitOutOfRotation` | warning |
+| `WgfleetExitFailingInRotation` | warning |
 | `WgfleetExitTunnelHealthStale` | warning |
 | `WgfleetReserveTierActive` | warning |
 | `WgfleetStandbyTierUnusable` | warning |

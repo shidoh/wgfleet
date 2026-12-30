@@ -695,17 +695,20 @@ type ExitTunnelHealth struct {
 	LastTestUnix int64                  `protobuf:"varint,4,opt,name=last_test_unix,json=lastTestUnix,proto3" json:"last_test_unix,omitempty"` // unix seconds of the last delay test (0 = none)
 	Selected     bool                   `protobuf:"varint,5,opt,name=selected,proto3" json:"selected,omitempty"`                               // currently chosen by the wg-best group
 	// The MASTER'S OWN verdict, from its multi-destination probe — a different and
-	// stricter judgement than mihomo's `alive` above, and the one that actually
-	// pulls an exit out of the load balancer. Additive (ADR-0029 rev 2); an older
+	// stricter judgement than mihomo's `alive` above, and the one that takes an exit
+	// out of rotation. Additive (ADR-0029 rev 2); an older
 	// controller ignores these and sees the same report it saw before, so no wire
 	// version bump.
-	HeldOut       bool  `protobuf:"varint,6,opt,name=held_out,json=heldOut,proto3" json:"held_out,omitempty"`                     // our probe is holding this exit out of rotation
+	HeldOut       bool  `protobuf:"varint,6,opt,name=held_out,json=heldOut,proto3" json:"held_out,omitempty"`                     // out of rotation: no new connection goes through this exit
 	Reachable     int32 `protobuf:"varint,7,opt,name=reachable,proto3" json:"reachable,omitempty"`                                // destinations the last probe reached
 	Probed        int32 `protobuf:"varint,8,opt,name=probed,proto3" json:"probed,omitempty"`                                      // destinations the last probe attempted (0 = not sampled)
 	HeldSinceUnix int64 `protobuf:"varint,9,opt,name=held_since_unix,json=heldSinceUnix,proto3" json:"held_since_unix,omitempty"` // unix seconds the current hold began (0 = not held)
 	// Member of the tier the group routes through, carrying or not. Additive: an
 	// older agent leaves it false and the console falls back to `selected` alone.
-	InRotation    bool `protobuf:"varint,10,opt,name=in_rotation,json=inRotation,proto3" json:"in_rotation,omitempty"`
+	InRotation bool `protobuf:"varint,10,opt,name=in_rotation,json=inRotation,proto3" json:"in_rotation,omitempty"`
+	// The last probe reached too few destinations. Not the same as held_out: an exit
+	// that fails can still carry traffic. Additive; an older agent leaves it false.
+	ProbeFailed   bool `protobuf:"varint,11,opt,name=probe_failed,json=probeFailed,proto3" json:"probe_failed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -806,6 +809,13 @@ func (x *ExitTunnelHealth) GetHeldSinceUnix() int64 {
 func (x *ExitTunnelHealth) GetInRotation() bool {
 	if x != nil {
 		return x.InRotation
+	}
+	return false
+}
+
+func (x *ExitTunnelHealth) GetProbeFailed() bool {
+	if x != nil {
+		return x.ProbeFailed
 	}
 	return false
 }
@@ -4088,7 +4098,7 @@ const file_wgfleet_v1_node_service_proto_rawDesc = "" +
 	"\x02ok\x18\x02 \x01(\bR\x02ok\x12\x16\n" +
 	"\x06detail\x18\x03 \x01(\tR\x06detail\x12\x1d\n" +
 	"\n" +
-	"latency_ms\x18\x04 \x01(\x03R\tlatencyMs\"\xb3\x02\n" +
+	"latency_ms\x18\x04 \x01(\x03R\tlatencyMs\"\xd6\x02\n" +
 	"\x10ExitTunnelHealth\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05alive\x18\x02 \x01(\bR\x05alive\x12\x19\n" +
@@ -4101,7 +4111,8 @@ const file_wgfleet_v1_node_service_proto_rawDesc = "" +
 	"\x0fheld_since_unix\x18\t \x01(\x03R\rheldSinceUnix\x12\x1f\n" +
 	"\vin_rotation\x18\n" +
 	" \x01(\bR\n" +
-	"inRotation\"-\n" +
+	"inRotation\x12!\n" +
+	"\fprobe_failed\x18\v \x01(\bR\vprobeFailed\"-\n" +
 	"\x0fReportStatusAck\x12\x1a\n" +
 	"\breceived\x18\x01 \x01(\rR\breceived\"\xd5\a\n" +
 	"\bNodeSpec\x12\x12\n" +

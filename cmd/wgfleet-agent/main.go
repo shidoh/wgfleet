@@ -918,6 +918,8 @@ func (a *agent) reconcile(base context.Context, plan bool) error {
 		if a.tier != nil {
 			usable, total := a.tier.StandbyHealth()
 			a.metrics.ObserveTier(a.tier.ReserveIsActive(), a.tier.Rotation(), usable, total)
+			selectionFailed, noWitness := a.tier.ExitGateHealth()
+			a.metrics.ObserveExitGate(exitProbeHealth(a.tier.RotationVerdicts()), selectionFailed, noWitness)
 			a.metrics.ObserveStandbyTransports(standbyTransportHealth(a.tier, spec))
 			a.metrics.ObserveStandbyMembers(a.tier.StandbyMemberHealth())
 		}
@@ -1527,7 +1529,7 @@ func (a *agent) latestHandshake(ctx context.Context) time.Time {
 
 // wgBestGroupName is the mihomo load-balance group the master routes through; its
 // current selection marks the exit carrying traffic.
-const wgBestGroupName = "wg-best"
+const wgBestGroupName = mihomo.BestGroup
 
 // standbyTransportHealth relabels the tier selector's standby verdicts from the
 // mihomo PROXY name it probes ("exit-a-reality") to the exit node plus transport an
@@ -1547,6 +1549,18 @@ func standbyTransportHealth(tier *master.TierSelector, spec domain.NodeSpec) map
 	for _, st := range mihomo.StandbyTransports(*spec.Master) {
 		if usable, ok := verdicts[st.Proxy]; ok {
 			out[metrics.StandbyTransport{Exit: st.Exit, Transport: string(st.Transport)}] = usable
+		}
+	}
+	return out
+}
+
+// exitProbeHealth is the last probe result of each exit of the active tier. An exit
+// without a recent one is left out: that is not evidence either way.
+func exitProbeHealth(verdicts map[string]master.ExitVerdict) map[string]bool {
+	out := make(map[string]bool, len(verdicts))
+	for exit, v := range verdicts {
+		if v.Probed > 0 {
+			out[exit] = !v.Failing
 		}
 	}
 	return out
@@ -1575,7 +1589,7 @@ func exitHealthForMaster(proxiesJSON []byte, spec domain.NodeSpec) []domain.Exit
 
 // withTierVerdicts joins mihomo's view of the tunnels with the master's own
 // judgement of them. mihomo answers "is this exit in the load balancer"; only the
-// tier selector knows whether OUR probe is what took it out, on what evidence, and
+// tier selector knows whether OUR probe took it out of rotation, on what evidence, and
 // since when — and until this join that answer never left the node.
 //
 // Exits with no verdict are left untouched rather than defaulted: the reserve tier
@@ -1592,7 +1606,7 @@ func withTierVerdicts(health []domain.ExitTunnelHealth, verdicts map[string]mast
 			continue
 		}
 		out[i].HeldOut = v.HeldOut
-		out[i].Reachable, out[i].Probed = v.Reachable, v.Probed
+		out[i].Reachable, out[i].Probed, out[i].ProbeFailed = v.Reachable, v.Probed, v.Failing
 		out[i].HeldSince = v.Since
 	}
 	return out

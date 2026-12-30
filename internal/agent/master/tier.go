@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -79,11 +81,10 @@ const (
 	// ADR-0025's plan item 6 promised "per-transport reachability"; the
 	// active-transport metric shipped and this half did not.
 	defaultStandbyEvery = 10
-	// defaultHoldRecover is how many consecutive clean probes return a held-out
-	// member to the normal rotating scan. It is a WATCH window, not a quarantine:
-	// a clean probe has already told mihomo the member is alive again (see
-	// tierUsable), so this only decides how long we keep sampling it every pass.
-	defaultHoldRecover = 2
+	// defaultSweepWidth is how many members a sweep probes at once. A dead member takes
+	// a whole timeout to say so, and one after another four of them would not fit into
+	// the probing budget.
+	defaultSweepWidth = 4
 )
 
 // memberProbe reports how many of the probe destinations `name` could reach, and
@@ -91,21 +92,12 @@ const (
 // API is unreachable, or the phase had no budget left to ask), NOT that the member
 // is down. Every caller here must treat a non-nil error as "hold the current
 // verdict" — judging on it is how a member nobody asked ends up out of rotation.
+// A sweep calls it from several goroutines at once.
 //
 // The ctx passed per call may be ignored by the implementation: budgetedProbe (the
 // production one) substitutes its own, because handing a probe a deadline that can
 // expire mid-flight is what evicts healthy exits from wg-best.
 type memberProbe func(ctx context.Context, name string) (ok, total int, err error)
-
-// holdRecord is what we know about a member we are holding out: the probe result
-// that produced the verdict, when the spell began, and how many consecutive clean
-// probes it has answered since (the counter release() walks back to zero).
-type holdRecord struct {
-	clean     int
-	reachable int
-	probed    int
-	since     time.Time
-}
 
 // memberSample is the last probe result of one tier member, and when it was taken.
 type memberSample struct {
@@ -115,19 +107,20 @@ type memberSample struct {
 }
 
 // ExitVerdict is the master's own judgement on one exit of the tier that carries
-// traffic — the cause behind an exit vanishing from the load balancer, in the
-// three facts an operator asks for in that order: is it out, on what evidence,
-// and since when.
+// traffic, in the three facts an operator asks for in that order: is it out, on what
+// evidence, and since when.
 type ExitVerdict struct {
+	// HeldOut is what mihomo runs: no new connection goes through this exit, because
+	// the exit gate sends its share to others. Failing is the last probe result alone.
+	// An exit can fail and still carry traffic: for the first passes, when it is the
+	// only one, or when no other exit does better.
 	HeldOut bool
-	// Reachable/Probed are the last multi-destination probe result. Probed == 0
-	// means this member has not been sampled since it was last judged healthy —
-	// the walk stops at the first usable member, so a green tier leaves most of its
-	// members unprobed on most passes. Absent evidence, not evidence of health.
+	Failing bool
+	// Reachable/Probed are the last multi-destination probe result. Probed == 0 means
+	// there is none from the last few minutes, which is not evidence of health.
 	Reachable int
 	Probed    int
-	// Since is when the current hold began, NOT when it was last re-confirmed. Zero
-	// when the member is not held out.
+	// Since is when the exit was taken out. Zero when it is not held out.
 	Since time.Time
 }
 
@@ -152,16 +145,15 @@ type TierSelector struct {
 	reserveFresh  time.Duration
 	minReachable  int
 	warmEvery     int
-	holdRecover   int
+	sweepWidth    int
 	now           func() time.Time
 
-	// heldOut are the members our probe last judged unusable, mapped to the
-	// substance of that verdict. They are re-probed EVERY pass — see tierUsable for
-	// why that is the whole fix and not a detail.
-	heldOut map[string]holdRecord
-	// samples is the last probe result of every member of either tier. Unlike
-	// heldOut it is evidence, not a verdict, and it covers the idle reserve too.
+	// samples is the last probe result of every member of either tier; swept holds
+	// those taken in the current pass.
 	samples map[string]memberSample
+	swept   map[string]memberSample
+	// gate takes single exits of the active tier out of rotation.
+	gate *exitGate
 	// inRotation is the tier whose members wg-best actually routes through, as of
 	// the last decision. Kept so Rotation() can answer without probing.
 	inRotation []string
@@ -190,7 +182,7 @@ type TierSelector struct {
 }
 
 func NewTierSelector(log *slog.Logger) *TierSelector {
-	return &TierSelector{
+	s := &TierSelector{
 		log:           log,
 		failStreak:    defaultTierFailStreak,
 		recoverStreak: defaultTierRecoverStreak,
@@ -199,12 +191,15 @@ func NewTierSelector(log *slog.Logger) *TierSelector {
 		reserveFresh:  defaultReserveFresh,
 		minReachable:  defaultMinReachable,
 		warmEvery:     defaultWarmEvery,
-		holdRecover:   defaultHoldRecover,
+		sweepWidth:    defaultSweepWidth,
 		standbyEvery:  defaultStandbyEvery,
 		now:           time.Now,
-		heldOut:       map[string]holdRecord{},
 		samples:       map[string]memberSample{},
+		swept:         map[string]memberSample{},
 	}
+	s.gate = &exitGate{log: log, now: func() time.Time { return s.now() },
+		exits: map[string]*gatedExit{}, heldOut: map[string]time.Time{}}
+	return s
 }
 
 // StandbyHealth reports what the warm probe knows about the idle reserve tier: how
@@ -294,18 +289,13 @@ func (s *TierSelector) StandbyTransportHealth() map[string]bool {
 	return out
 }
 
-// Rotation reports, for each exit in the tier that currently carries traffic,
-// whether our multi-destination verdict is holding it out of the load balancer.
-// Empty before the first decision.
+// Rotation reports, for each exit in the tier that currently carries traffic, whether
+// it is held out: whether mihomo, by its own account, gives it no new connections
+// because the exit gate took it out. Empty before the first decision.
 //
 // It covers the ACTIVE tier only. An idle reserve member is not in the group at
 // all, so "held out" says nothing about it, and publishing one would invite an
 // alert on an exit that carries no traffic by design.
-//
-// This is the only place the verdict is legible from outside. mihomo's own view —
-// exported by the controller as wgfleet_exit_tunnel_alive — shows the effect, an
-// exit gone from the balancer, but never which of the two health criteria put it
-// there.
 func (s *TierSelector) Rotation() map[string]bool {
 	out := make(map[string]bool, len(s.inRotation))
 	for m, v := range s.RotationVerdicts() {
@@ -315,22 +305,27 @@ func (s *TierSelector) Rotation() map[string]bool {
 }
 
 // RotationVerdicts is Rotation() with the evidence attached: for every exit in the
-// tier that carries traffic, whether we are holding it out, on what probe result,
-// and since when. The agent puts it in the status report, so the console can say
-// WHY an exit stopped carrying instead of only that it did — the question the
-// journal on the master answered and nothing else could.
+// tier that carries traffic, whether it is held out and since when, and what the last
+// probe through it found. The agent puts it in the status report, so the console can
+// say WHY an exit stopped carrying instead of only that it did.
 func (s *TierSelector) RotationVerdicts() map[string]ExitVerdict {
 	out := make(map[string]ExitVerdict, len(s.inRotation))
 	for _, m := range s.inRotation {
-		rec, held := s.heldOut[m]
-		out[m] = ExitVerdict{
-			HeldOut:   held,
-			Reachable: rec.reachable,
-			Probed:    rec.probed,
-			Since:     rec.since,
+		since, held := s.gate.heldOut[m]
+		v := ExitVerdict{HeldOut: held, Since: since}
+		if r, fresh := s.freshSample(m); fresh {
+			v.Reachable, v.Probed, v.Failing = r.reachable, r.probed, !s.usable(r)
 		}
+		out[m] = v
 	}
 	return out
+}
+
+// ExitGateHealth reports what keeps the exit gate from doing its job. unapplied:
+// mihomo does not route the way the gate wants. noWitness: exits failed the last pass,
+// but none did well enough to tell a bad exit from a bad uplink, so none was judged.
+func (s *TierSelector) ExitGateHealth() (unapplied, noWitness bool) {
+	return s.gate.unapplied, s.gate.noWitness
 }
 
 // warmStandby probes every member of the idle reserve so its tunnels stay
@@ -338,27 +333,63 @@ func (s *TierSelector) RotationVerdicts() map[string]ExitVerdict {
 // primary; it only stops a failover that would land them on it.
 //
 // The members sampled longest ago go first: a dead one costs a whole timeout, so a
-// sweep may run out of budget, and a fixed order would never reach the last ones.
+// large sweep may run out of budget, and a fixed order would never reach the last ones.
 func (s *TierSelector) warmStandby(ctx context.Context, probe memberProbe, members []string) {
 	order := slices.Clone(members)
 	slices.SortStableFunc(order, func(a, b string) int {
 		return s.samples[a].at.Compare(s.samples[b].at)
 	})
-	for _, m := range order {
-		if ok, total, err := probe(ctx, m); err == nil {
-			s.record(m, ok, total)
-		}
-		// A blind sample leaves the last result standing until it is stale.
-	}
+	// A blind sample leaves the last result standing until it is stale.
+	s.sweep(ctx, probe, order)
 	if s.log != nil && s.reserveKnownDead(members) {
 		// Worth a warning on its own: there is nowhere to go if the primary fails.
 		s.log.Warn("standby tier has no usable member", "members", len(members))
 	}
 }
 
+// sweep probes the members, several at once, and records the results. Members are
+// started in the order given, so the ones the budget does not reach are the last ones.
+func (s *TierSelector) sweep(ctx context.Context, probe memberProbe, members []string) {
+	type result struct {
+		ok, total int
+		err       error
+	}
+	results := make([]result, len(members))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(s.sweepWidth, len(members)) {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(members) {
+					return
+				}
+				ok, total, err := probe(ctx, members[i])
+				results[i] = result{ok, total, err}
+			}
+		})
+	}
+	wg.Wait()
+	for i, r := range results {
+		if r.err == nil {
+			s.record(members[i], r.ok, r.total)
+		}
+	}
+}
+
 // record keeps the last probe result of a member.
 func (s *TierSelector) record(member string, ok, total int) {
-	s.samples[member] = memberSample{reachable: ok, probed: total, at: s.now()}
+	r := memberSample{reachable: ok, probed: total, at: s.now()}
+	s.samples[member], s.swept[member] = r, r
+}
+
+// usable reports whether a probe result counts as working.
+func (s *TierSelector) usable(r memberSample) bool { return s.reaches(r.reachable, r.probed) }
+
+// knownDown reports whether the last result of a member, if recent, was a failure.
+func (s *TierSelector) knownDown(member string) bool {
+	r, fresh := s.freshSample(member)
+	return fresh && !s.usable(r)
 }
 
 // freshSample is the member's last probe result, if recent enough to act on.
@@ -372,7 +403,7 @@ func (s *TierSelector) freshSample(member string) (memberSample, bool) {
 // no: it is unknown, not down, and an unknown reserve beats a dead primary.
 func (s *TierSelector) reserveKnownDead(reserve []string) bool {
 	for _, m := range reserve {
-		if r, fresh := s.freshSample(m); !fresh || s.reaches(r.reachable, r.probed) {
+		if !s.knownDown(m) {
 			return false
 		}
 	}
@@ -383,7 +414,7 @@ func (s *TierSelector) reserveKnownDead(reserve []string) bool {
 func (s *TierSelector) reserveKnownUsable(reserve []string) bool {
 	return slices.ContainsFunc(reserve, func(m string) bool {
 		r, fresh := s.freshSample(m)
-		return fresh && s.reaches(r.reachable, r.probed)
+		return fresh && s.usable(r)
 	})
 }
 
@@ -399,7 +430,7 @@ func (s *TierSelector) StandbyVerdicts() map[string]ExitVerdict {
 		if r, fresh := s.freshSample(m); fresh {
 			// HeldOut stays false on purpose. This member is in no rotation, so there is
 			// no rotation to be held out of; what we have is evidence, not a verdict.
-			out[m] = ExitVerdict{Reachable: r.reachable, Probed: r.probed}
+			out[m] = ExitVerdict{Reachable: r.reachable, Probed: r.probed, Failing: !s.usable(r)}
 		}
 	}
 	return out
@@ -411,16 +442,18 @@ func (s *TierSelector) StandbyMemberHealth() map[string]bool {
 	verdicts := s.StandbyVerdicts()
 	out := make(map[string]bool, len(verdicts))
 	for m, v := range verdicts {
-		out[m] = s.reaches(v.Reachable, v.Probed)
+		out[m] = !v.Failing
 	}
 	return out
 }
 
 // ReserveActive returns the tier decision for this pass: true routes wg-best to
-// the reserve tier. With no reserve configured it always returns false — there is
-// nowhere to fail over to, so probing would burn API calls for no decision.
+// the reserve tier. With no reserve configured it always returns false: there is nowhere
+// to fail over to. The exits are still probed if there are two or more, because the
+// same results tell the exit gate which of them to take out of rotation.
 func (s *TierSelector) ReserveActive(ctx context.Context, probe memberProbe, primary, reserve []string) (active bool) {
 	s.pass++
+	clear(s.swept)
 	if s.pass == 1 {
 		s.restoreState(primary, reserve)
 	}
@@ -433,6 +466,7 @@ func (s *TierSelector) ReserveActive(ctx context.Context, probe memberProbe, pri
 		if active {
 			s.inRotation, s.idleReserve = reserve, nil
 		}
+		s.gate.step(s.inRotation, s.swept, s.usable)
 		s.saveState()
 	}()
 	if len(reserve) == 0 {
@@ -440,6 +474,9 @@ func (s *TierSelector) ReserveActive(ctx context.Context, probe memberProbe, pri
 		// starts from a clean slate rather than inheriting a stale count.
 		s.consecFail, s.consecOK, s.reserveFail = 0, 0, 0
 		s.reserveActive = false
+		if len(primary) > 1 {
+			s.tierUsable(ctx, probe, primary)
+		}
 		return false
 	}
 	if len(primary) == 0 {
@@ -477,14 +514,14 @@ func (s *TierSelector) ReserveActive(ctx context.Context, probe memberProbe, pri
 	if s.log != nil {
 		s.log.Debug("tier decision", "primary_usable", usable, "reserve_active", s.reserveActive,
 			"consec_fail", s.consecFail, "consec_ok", s.consecOK, "reserve_fail", s.reserveFail,
-			"held_out", len(s.heldOut))
+			"held_out", len(s.gate.heldOut))
 	}
 
 	switch {
 	case !s.reserveActive && s.consecFail >= s.failStreak:
 		s.failOver(reserve)
 	case s.reserveActive && s.consecOK >= s.recoverStreak:
-		s.failBack(reserve)
+		s.failBack()
 	}
 	return s.reserveActive
 }
@@ -499,25 +536,17 @@ func (s *TierSelector) ReserveActive(ctx context.Context, probe memberProbe, pri
 // as long as the first is dead — a recovered primary never noticed behind a dead
 // reserve. So a tier that got nothing goes first next time.
 func (s *TierSelector) probeTiers(ctx context.Context, probe memberProbe, primary, reserve []string) (usable, known bool) {
-	samples := 0
-	counted := func(ctx context.Context, name string) (int, int, error) {
-		ok, total, err := probe(ctx, name)
-		if err == nil {
-			samples++
-		}
-		return ok, total, err
-	}
-	checkPrimary := func() { usable, known = s.tierUsable(ctx, counted, primary) }
+	checkPrimary := func() { usable, known = s.tierUsable(ctx, probe, primary) }
 	if !s.reserveActive && !s.sweepDue() {
 		checkPrimary()
 		return usable, known
 	}
 	checkReserve := func() {
 		if s.reserveActive {
-			s.checkActiveReserve(ctx, counted, reserve)
+			s.checkActiveReserve(ctx, probe, reserve)
 			return
 		}
-		s.warmStandby(ctx, counted, reserve)
+		s.warmStandby(ctx, probe, reserve)
 	}
 
 	first, second := checkPrimary, checkReserve
@@ -525,9 +554,9 @@ func (s *TierSelector) probeTiers(ctx context.Context, probe memberProbe, primar
 		first, second = checkReserve, checkPrimary
 	}
 	first()
-	firstSamples := samples
+	firstSamples := len(s.swept)
 	second()
-	secondStarved := firstSamples > 0 && samples == firstSamples
+	secondStarved := firstSamples > 0 && len(s.swept) == firstSamples
 
 	switch {
 	case s.reserveActive:
@@ -551,7 +580,7 @@ func (s *TierSelector) sweepDue() bool {
 }
 
 // checkActiveReserve judges the reserve tier while it carries traffic, by the same
-// rules as the primary: held-out members, early exit, an unasked member is unknown.
+// rules as the primary.
 func (s *TierSelector) checkActiveReserve(ctx context.Context, probe memberProbe, reserve []string) {
 	usable, known := s.tierUsable(ctx, probe, reserve)
 	switch {
@@ -563,97 +592,76 @@ func (s *TierSelector) checkActiveReserve(ctx context.Context, probe memberProbe
 	}
 }
 
-// tierUsable reports whether ANY member of the tier can reach enough destinations.
-// One healthy member is enough: mihomo balances across whatever remains, so a tier
-// is "down" only when every member is. known=false means the probe could not be
-// taken at all and the caller must not act on the result.
+// tierUsable probes every member of the tier and reports whether ANY of them can reach
+// enough destinations. One is enough: the exit gate takes the others out of rotation,
+// so a tier is "down" only when every member is. known=false means the caller must not
+// act on the result: nothing was sampled, or the only hope is a member nobody asked.
 //
-// The walk STARTS AT A ROTATING OFFSET. Stopping at the first usable member is what
-// keeps the probe cheap on a healthy tier, but starting at index 0 every time meant
-// members[0] absorbed the entire probe load forever while the rest were never
-// sampled. The first member then takes several times the probe load of its
-// peers and shows a latency spread they do not — a "latency spike" that looks like
-// a network fault but is self-inflicted probe contention.
-// Rotating spreads the load without giving up the early exit.
-// A verdict here is not just an observation, and that is the part the original
-// version of this function missed. `GET /proxies/{name}/delay` — how ProbeMember
-// asks the question — RECORDS its result in mihomo and flips the proxy's `alive`
-// flag, which is exactly what removes a member from a load-balance group.
-// Probing a reserve proxy at an unroutable address turns alive false; probing it
-// at cp.cloudflare.com turns it back true.
+// Every member, every pass, even though the first good answer settles this question:
+// the exit gate needs a result for each of them. mihomo's own check cannot replace it,
+// because an exit under a block often still answers the one small URL that check uses.
 //
-// So this probe and the group's own health check write the SAME flag under
-// DIFFERENT criteria — ours across four independent destinations, mihomo's against
-// one lightweight URL every `interval`. Ours evicts a censored or dead exit;
-// mihomo's revives it on the weaker test. Whoever wrote last wins, and the early
-// exit meant a failing member often went several passes unprobed, so mihomo won
-// almost every time: failed verdicts were undone rather than sustained, and a
-// broken exit flapped in and out of rotation instead of leaving it.
-//
-// Held-out members are therefore re-probed ALL of them, every pass — right after
-// one member of the live rotation (see below for why not before it). A
-// still-failing member has its verdict re-written before mihomo's next interval,
-// so our stricter judgement is the one that sticks. On a healthy tier the set is
-// empty and this costs nothing — the early exit is untouched.
+// The order rotates, and members whose last result was a failure go last. A dead one
+// costs a whole timeout, so when the budget does not cover a large tier it is the dead
+// that go unasked, not a healthy exit whose answer keeps the tier up.
 func (s *TierSelector) tierUsable(ctx context.Context, probe memberProbe, members []string) (usable, known bool) {
-	var free, held []string
-	for i := range members {
-		m := members[(s.pass+i)%len(members)]
-		if _, isHeld := s.heldOut[m]; isHeld {
-			held = append(held, m)
-		} else {
-			free = append(free, m)
-		}
+	start := s.pass % len(members)
+	order := slices.Concat(members[start:], members[:start])
+	down := make(map[string]bool, len(members))
+	for _, m := range members {
+		down[m] = s.knownDown(m)
 	}
+	slices.SortStableFunc(order, func(a, b string) int {
+		switch {
+		case down[a] == down[b]:
+			return 0
+		case down[a]:
+			return 1
+		}
+		return -1
+	})
+	scout := order[0]
+	probe, second := s.withSecondChance(probe, scout, down[scout])
+	s.sweep(ctx, probe, order)
 
-	// A member the phase budget never reached is UNKNOWN, not down. Counting it as
-	// down lets a tier fail over while a healthy member was never even asked. A skipped held-out member keeps its standing verdict instead — it was
-	// judged unusable and nothing since says otherwise — which is what still lets a
-	// genuinely dead tier fail over when one pass cannot cover every member.
-	anyKnown, anyUsable, freeBlind := false, false, false
-	sample := func(m string, isHeld, reask bool) bool {
-		ok, total, err := probe(ctx, m)
-		if err != nil {
-			if !isHeld {
-				freeBlind = true
-			}
-			return false
+	works := func(m string) bool { r, asked := s.swept[m]; return asked && s.usable(r) }
+	if r, asked := second(); asked && !slices.ContainsFunc(order, works) {
+		if s.usable(r) && s.log != nil {
+			s.log.Info("exit failed one probe and answered the re-ask",
+				"exit", scout, "first", s.swept[scout].reachable, "reask", r.reachable, "of", r.probed)
 		}
-		anyKnown = true
-		if reask && !s.reaches(ok, total) {
-			ok, total = s.reaskOnce(ctx, probe, m, ok, total)
-		}
-		return s.judge(m, ok, total)
+		s.record(scout, r.reachable, r.probed)
 	}
+	asked, unknown := false, false
+	for _, m := range order {
+		r, now := s.swept[m]
+		switch {
+		case now:
+			asked = true
+			usable = usable || s.usable(r)
+			s.logTurn(m, r, down[m])
+		case !down[m]:
+			// A member the phase budget never reached is UNKNOWN, not down. Counting it
+			// as down lets a tier fail over while a healthy member was never even asked.
+			// One that failed when it was last asked keeps that verdict instead, which is
+			// what still lets a genuinely dead tier fail over when one pass cannot cover
+			// every member.
+			unknown = true
+		}
+	}
+	return usable, asked && (usable || !unknown)
+}
 
-	// One member of the live rotation goes FIRST. Held-out members are usually dead
-	// and each burns a whole probe timeout; asked first, two of them exhausted the
-	// phase budget every pass, the healthy members were never sampled, and the
-	// recovery streak reset forever. A healthy member answers in
-	// milliseconds, so going first costs the held-out re-probe almost nothing.
-	//
-	// This first member — the scout — is the only one re-asked before being held out
-	// (see reaskOnce). Members walked AFTER a failed scout are not: by then the tier
-	// itself looks sick, and a second timeout per member would only slow the failover
-	// a dead tier needs.
-	if len(free) > 0 {
-		anyUsable = sample(free[0], false, true)
-		free = free[1:]
+// logTurn reports a member whose probe result has turned since the last one. It says
+// nothing about traffic: whether the exit leaves the rotation is up to the exit gate.
+func (s *TierSelector) logTurn(m string, r memberSample, wasDown bool) {
+	switch {
+	case s.log == nil || wasDown == !s.usable(r):
+	case wasDown:
+		s.log.Info("exit passes the probe again", "exit", m, "reachable", r.reachable, "probed", r.probed)
+	default:
+		s.log.Warn("exit failed the probe", "exit", m, "reachable", r.reachable, "probed", r.probed)
 	}
-	for _, m := range held {
-		if sample(m, true, false) {
-			anyUsable = true
-		}
-	}
-	if anyUsable {
-		return true, true
-	}
-	for _, m := range free {
-		if sample(m, false, false) {
-			return true, true
-		}
-	}
-	return false, anyKnown && !freeBlind
 }
 
 // reaches reports whether a probe result counts as usable: enough destinations
@@ -662,38 +670,53 @@ func (s *TierSelector) reaches(ok, total int) bool {
 	return total > 0 && ok >= min(s.minReachable, total)
 }
 
-// reaskOnce probes a member that has just failed one more time and returns the
-// result to judge it on.
+// withSecondChance wraps the probe of a sweep so that the scout, the first member, is
+// asked once more right after it fails, unless another member has worked by then. second
+// returns that result once the sweep is over; it counts only if the whole tier failed.
+// down says the scout had already failed the time before; then there is no surprise to
+// double-check.
 //
-// One failed sample is weak evidence and the price of acting on it is high. A
-// single client's download can fill a master's link, so one probe of an exit
-// reaches 1 of 4 destinations and the exit leaves the rotation. wg-best hashes sites to
-// exits, so that exit's share of sites moves to another exit — and moves back when
-// the next pass finds it fine. Every session pinned to an exit's address breaks twice.
-// A member that answers the moment it is asked again was never down; it lost a race
-// with a full queue.
+// One failed sample is weak evidence, and here acting on it moves every client to
+// another tier. A single download can fill a master's link, so that one probe of each
+// exit reaches 1 of 4 destinations; a member that answers the moment it is asked again
+// was never down, it lost a race with a full queue. One member is enough to ask: a
+// second timeout for each would only slow the failover a dead tier needs. And it is
+// asked during the sweep, not after it, because a large tier that times out leaves no
+// budget for one more probe.
 //
-// The re-ask also undoes the damage of the first one: the failed `delay` call has
-// already written alive=false into mihomo, and a passing one writes it back within
-// seconds instead of leaving the exit out until the next pass.
+// With a single exit in the tier there are no slots, and the re-ask also undoes the
+// damage of the first one: the failed `delay` call has written alive=false on a member
+// of wg-best, and a passing one writes it back within seconds.
 //
-// A blind re-ask (the phase is out of budget) is not evidence of recovery, so the
-// member is judged on the sample that was actually taken.
-func (s *TierSelector) reaskOnce(ctx context.Context, probe memberProbe, m string, ok, total int) (int, int) {
-	ok2, total2, err := probe(ctx, m)
-	if err != nil {
-		return ok, total
+// A blind sample or re-ask (the phase is out of budget) changes nothing.
+func (s *TierSelector) withSecondChance(probe memberProbe, scout string, down bool) (wrapped memberProbe, second func() (memberSample, bool)) {
+	var works atomic.Bool
+	var again atomic.Pointer[memberSample]
+	wrapped = func(ctx context.Context, name string) (int, int, error) {
+		ok, total, err := probe(ctx, name)
+		switch {
+		case err != nil:
+			return ok, total, err
+		case s.reaches(ok, total):
+			works.Store(true)
+		case name == scout && !down && !works.Load():
+			if ok2, total2, err2 := probe(ctx, name); err2 == nil {
+				again.Store(&memberSample{reachable: ok2, probed: total2})
+			}
+		}
+		return ok, total, nil
 	}
-	if s.reaches(ok2, total2) && s.log != nil {
-		s.log.Info("exit failed one probe and answered the re-ask; kept in rotation",
-			"exit", m, "first", ok, "of", total, "reask", ok2, "reask_of", total2)
+	second = func() (memberSample, bool) {
+		if r := again.Load(); r != nil {
+			return *r, true
+		}
+		return memberSample{}, false
 	}
-	return ok2, total2
+	return wrapped, second
 }
 
-// forgetDeparted drops held-out records and samples of members that are in neither
-// tier any more — a transport switch renames every proxy, and the old names were
-// otherwise held (and counted) forever without ever being probed again.
+// forgetDeparted drops the samples of members that are in neither tier any more — a
+// transport switch renames every proxy, and the old names are never probed again.
 func (s *TierSelector) forgetDeparted(primary, reserve []string) {
 	current := make(map[string]bool, len(primary)+len(reserve))
 	for _, m := range primary {
@@ -702,73 +725,9 @@ func (s *TierSelector) forgetDeparted(primary, reserve []string) {
 	for _, m := range reserve {
 		current[m] = true
 	}
-	for m := range s.heldOut {
-		if !current[m] {
-			delete(s.heldOut, m)
-		}
-	}
 	for m := range s.samples {
 		if !current[m] {
 			delete(s.samples, m)
 		}
-	}
-}
-
-// judge turns one member's probe result into a usable/unusable verdict and keeps
-// the held-out set in step with it. Callers must not invoke it on a blind sample.
-func (s *TierSelector) judge(member string, ok, total int) bool {
-	s.record(member, ok, total)
-	if s.reaches(ok, total) {
-		s.release(member, ok, total)
-		return true
-	}
-	s.hold(member, ok, total)
-	return false
-}
-
-// hold records that the member is out of rotation. The first pass of a spell is a
-// WARNING because it is a data-plane change — this exit stops carrying client
-// traffic — and nothing else in the system says so out loud.
-func (s *TierSelector) hold(member string, ok, total int) {
-	if s.heldOut == nil {
-		s.heldOut = map[string]holdRecord{}
-	}
-	prev, already := s.heldOut[member]
-	// The stamp survives a re-confirmation: it is when this spell BEGAN. Re-stamping
-	// every failing pass would make every hold read as seconds old no matter how
-	// long it had been running, which is the one number that decides whether an
-	// operator waits it out or goes looking.
-	since := prev.since
-	if !already || since.IsZero() {
-		since = s.now()
-	}
-	s.heldOut[member] = holdRecord{reachable: ok, probed: total, since: since}
-	if s.log == nil {
-		return
-	}
-	if already {
-		s.log.Info("held-out exit still failing", "exit", member, "reachable", ok, "probed", total)
-		return
-	}
-	s.log.Warn("exit held out of rotation", "exit", member, "reachable", ok, "probed", total)
-}
-
-// release walks a recovering member back to the normal rotating scan once it has
-// answered cleanly holdRecover times running. It does NOT gate the member's return
-// to traffic: the clean probe that got us here already told mihomo it is alive.
-func (s *TierSelector) release(member string, ok, total int) {
-	rec, held := s.heldOut[member]
-	if !held {
-		return
-	}
-	rec.clean++
-	rec.reachable, rec.probed = ok, total
-	if rec.clean < s.holdRecover {
-		s.heldOut[member] = rec
-		return
-	}
-	delete(s.heldOut, member)
-	if s.log != nil {
-		s.log.Warn("exit returned to rotation", "exit", member, "clean_passes", rec.clean)
 	}
 }
