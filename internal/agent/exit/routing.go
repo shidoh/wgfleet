@@ -187,7 +187,8 @@ func changeActions(prev, next string, pending []routing.Step) []reconcile.Action
 
 // strayActions removes rules of ours the intent does not name. The delete at the
 // change is one-shot, so one that pass left behind would otherwise stay until reboot,
-// keeping client traffic to its destination off the egress.
+// keeping client traffic to its destination off the egress, or traffic that is direct
+// now on it.
 func strayActions(strays []routing.StrayRule) []reconcile.Action {
 	if len(strays) == 0 {
 		return []reconcile.Action{reconcile.NoChangeAction("policy routing", "intent unchanged; kernel reflects it")}
@@ -195,7 +196,9 @@ func strayActions(strays []routing.StrayRule) []reconcile.Action {
 	var actions []reconcile.Action
 	for _, r := range strays {
 		actions = append(actions, routingExecActions([]routing.Step{routing.DeleteRuleStep(r.Pref)})...)
-		actions = append(actions, forgetFlowsTo(r.To))
+		if r.To != "" {
+			actions = append(actions, forgetFlowsTo(r.To))
+		}
 	}
 	return actions
 }

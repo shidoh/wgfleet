@@ -27,6 +27,10 @@ import (
 // the config's hash only once the command succeeded. Killed at any point in
 // between, the mark is what the next pass finds.
 //
+// For the same reason only the mark counts. A receipt for other content is no
+// evidence either: every write here marks it first, so somebody else changed the
+// config since — an agent without receipts, after a rollback — and loaded it.
+//
 // What that cannot see is a config left unloaded by an agent that wrote no
 // receipts: it is taken for loaded until it next changes.
 
@@ -35,15 +39,14 @@ import (
 // be guessed against offline.
 const configReceiptMode = 0o600
 
-// receiptPending opens the receipt of a config that is not known to be loaded. It
-// can never equal a digest.
+// receiptPending opens the receipt of a config that is not known to be loaded.
 const receiptPending = "pending "
 
 // ConfigReceipt records whether a service has loaded the config rendered for it.
 // It is read once, when built, so a plan answers from one snapshot.
 type ConfigReceipt struct {
 	path   string
-	digest string
+	digest string // recorded for whoever reads the file on the node; never compared
 	found  string // the receipt on disk at plan time
 	exists bool
 }
@@ -69,8 +72,8 @@ func NewConfigReceipt(file string, content ...[]byte) ConfigReceipt {
 }
 
 // Applied reports whether there is no reason to think the service runs anything
-// else: the receipt is for exactly this content, or there is none (see above).
-func (r ConfigReceipt) Applied() bool { return !r.exists || r.found == r.digest }
+// else than the config on disk: no write is marked as waiting for its step.
+func (r ConfigReceipt) Applied() bool { return !strings.HasPrefix(r.found, receiptPending) }
 
 // PendingStep returns the step a previous pass recorded and did not finish, "" when
 // there is none.

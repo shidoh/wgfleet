@@ -26,7 +26,8 @@ const (
 	gateRecoverStreak = 4
 	// gateWitness is how many destinations ANOTHER exit must reach for a bad pass to
 	// count. When nobody gets that far, the fault is the master's uplink or the probe
-	// destinations, not the exit.
+	// destinations, not the exit. An answer to a re-ask is no witness: the exit it is
+	// compared with was asked once, before it, over an uplink that may have been full.
 	gateWitness = 3
 	// gateMinHold is how long an exit stays out, doubled for each time it was taken
 	// out in the last gateMemory, up to gateMaxHold.
@@ -102,7 +103,7 @@ func (g *exitGate) step(members []string, samples map[string]memberSample, usabl
 		s, e.asked = samples[m]
 		e.usable = e.asked && usable(s)
 		e.reached = s.reachable
-		witness = witness || e.works() && s.reachable >= min(gateWitness, s.probed)
+		witness = witness || e.works() && !s.reasked && s.reachable >= min(gateWitness, s.probed)
 		anyFailed = anyFailed || e.failed()
 	}
 	g.noWitness = anyFailed && !witness

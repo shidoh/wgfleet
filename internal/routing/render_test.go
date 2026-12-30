@@ -746,6 +746,10 @@ func TestStrayRules(t *testing.T) {
 		{"a direct rule past the end of the list", spec, base + "112:\tfrom all to 203.0.113.2 lookup main\n",
 			[]StrayRule{{Pref: 112, To: "203.0.113.2"}}},
 		{"the master rule with no master address", noMaster, base, []StrayRule{{Pref: 100, To: "203.0.113.1"}}},
+		{"egress rules for traffic that is not the egress table's any more", spec,
+			base + "305:\tfrom 10.98.77.0/24 lookup 51820\n310:\tfrom all fwmark 0x33 lookup 51820\n",
+			[]StrayRule{{Pref: 305}, {Pref: 310}}},
+		{"a foreign rule at an egress priority is left alone", spec, base + "305:\tfrom 172.17.0.0/16 lookup 99\n", nil},
 		// Not ours: another tool's rule in the same range, in a shape we never write.
 		{"a foreign rule in the range is left alone", spec, base + "150:\tfrom 172.17.0.0/16 lookup 99\n", nil},
 		// Direct egress installs no rules at all; TeardownActions owns that cleanup.

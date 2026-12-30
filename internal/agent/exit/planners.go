@@ -525,15 +525,18 @@ func (p warpPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconcile.
 	if err != nil {
 		return nil, err
 	}
-	actions := []reconcile.Action{file}
+	// wg-quick reads the file only when it creates the interface: the receipt remembers
+	// a bounce that failed or was never reached.
+	loaded := reconcile.NewConfigReceipt(p.path, []byte(content))
+	actions := []reconcile.Action{loaded.Before(file, "restart")}
 	switch {
-	case file.Changes():
+	case !file.Changes() && !p.isUp():
+		actions = append(actions, loaded.LoadedBy(
+			reconcile.ExecAction("bring WARP interface up (was down)", "wg-quick", "up", p.path)))
+	case file.Changes() || !loaded.Applied():
 		actions = append(actions,
 			reconcile.BestEffortExecAction("bring WARP down (if up)", "wg-quick", "down", p.path),
-			reconcile.ExecAction("bring WARP interface up", "wg-quick", "up", p.path))
-	case !p.isUp():
-		actions = append(actions,
-			reconcile.ExecAction("bring WARP interface up (was down)", "wg-quick", "up", p.path))
+			loaded.LoadedBy(reconcile.ExecAction("bring WARP interface up", "wg-quick", "up", p.path)))
 	default:
 		actions = append(actions, reconcile.NoChangeAction("wg-quick", "WARP interface already up"))
 	}

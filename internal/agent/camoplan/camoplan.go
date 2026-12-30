@@ -137,7 +137,10 @@ func (p Planner) planSite(ctx context.Context, spec domain.NodeSpec, c domain.Ca
 	if err != nil {
 		return nil, err
 	}
-	actions := []reconcile.Action{page, cfgFile, composeFile}
+	loaded := reconcile.NewConfigReceipt(p.Paths.caddyfile(), []byte(caddyfile))
+	// Also a Caddyfile an earlier pass wrote and never got Caddy to load.
+	stale := cfgFile.Changes() || !loaded.Applied()
+	actions := []reconcile.Action{page, loaded.Before(cfgFile, "restart"), composeFile}
 	if a, ok := p.dirsAction(); ok {
 		actions = append(actions, a)
 	}
@@ -145,18 +148,24 @@ func (p Planner) planSite(ctx context.Context, spec domain.NodeSpec, c domain.Ca
 		actions = append(actions, a)
 	}
 	up := p.up(ctx)
+	composeApplied := reconcile.ComposeApplied(p.Paths.compose(), []byte(composeYAML))
 	switch {
-	case composeFile.Changes() || !reconcile.ComposeApplied(p.Paths.compose(), []byte(composeYAML)):
-		actions = append(actions, reconcile.ComposeUpAction("bring camouflage site up", p.Paths.compose(), []byte(composeYAML)))
-		if cfgFile.Changes() && !composeFile.Changes() && up {
-			actions = append(actions, restartAction(p.Paths.compose()))
+	case composeFile.Changes() || !composeApplied:
+		bringUp := reconcile.ComposeUpAction("bring camouflage site up", p.Paths.compose(), []byte(composeYAML))
+		if stale && (!composeFile.Changes() || composeApplied) && up {
+			// An unchanged definition makes `up -d` a no-op for a running container,
+			// so it would not reread the Caddyfile. A stopped one starts with it.
+			actions = append(actions, bringUp, loaded.LoadedBy(restartAction(p.Paths.compose())))
+		} else {
+			actions = append(actions, loaded.LoadedBy(bringUp))
 		}
-	case cfgFile.Changes() && up:
+	case stale && up:
 		// Caddy runs without its admin API, so a new Caddyfile needs a restart.
 		// Live REALITY sessions survive it; new ones wait about a second.
-		actions = append(actions, restartAction(p.Paths.compose()))
+		actions = append(actions, loaded.LoadedBy(restartAction(p.Paths.compose())))
 	case !up:
-		actions = append(actions, reconcile.ComposeUpAction("bring camouflage site up (was down)", p.Paths.compose(), []byte(composeYAML)))
+		actions = append(actions, loaded.LoadedBy(
+			reconcile.ComposeUpAction("bring camouflage site up (was down)", p.Paths.compose(), []byte(composeYAML))))
 	default:
 		actions = append(actions, reconcile.NoChangeAction(component, "camouflage site already up"))
 	}

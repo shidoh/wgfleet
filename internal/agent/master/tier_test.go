@@ -571,7 +571,7 @@ func budgetProbe(table map[string][2]int, n int) memberProbe {
 // markDown makes the last probe of these members a failure.
 func (s *testSelector) markDown(members ...string) {
 	for _, m := range members {
-		s.record(m, 0, 4)
+		s.record(m, memberSample{probed: 4})
 	}
 }
 

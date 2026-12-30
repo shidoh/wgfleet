@@ -104,6 +104,8 @@ type memberSample struct {
 	reachable int
 	probed    int
 	at        time.Time
+	// reasked: the exit failed its probe in this pass, and this is the one after it.
+	reasked bool
 }
 
 // ExitVerdict is the master's own judgement on one exit of the tier that carries
@@ -372,14 +374,14 @@ func (s *TierSelector) sweep(ctx context.Context, probe memberProbe, members []s
 	wg.Wait()
 	for i, r := range results {
 		if r.err == nil {
-			s.record(members[i], r.ok, r.total)
+			s.record(members[i], memberSample{reachable: r.ok, probed: r.total})
 		}
 	}
 }
 
 // record keeps the last probe result of a member.
-func (s *TierSelector) record(member string, ok, total int) {
-	r := memberSample{reachable: ok, probed: total, at: s.now()}
+func (s *TierSelector) record(member string, r memberSample) {
+	r.at = s.now()
 	s.samples[member], s.swept[member] = r, r
 }
 
@@ -630,7 +632,7 @@ func (s *TierSelector) tierUsable(ctx context.Context, probe memberProbe, member
 			s.log.Info("exit failed one probe and answered the re-ask",
 				"exit", scout, "first", s.swept[scout].reachable, "reask", r.reachable, "of", r.probed)
 		}
-		s.record(scout, r.reachable, r.probed)
+		s.record(scout, r)
 	}
 	asked, unknown := false, false
 	for _, m := range order {
@@ -701,7 +703,7 @@ func (s *TierSelector) withSecondChance(probe memberProbe, scout string, down bo
 			works.Store(true)
 		case name == scout && !down && !works.Load():
 			if ok2, total2, err2 := probe(ctx, name); err2 == nil {
-				again.Store(&memberSample{reachable: ok2, probed: total2})
+				again.Store(&memberSample{reachable: ok2, probed: total2, reasked: true})
 			}
 		}
 		return ok, total, nil

@@ -7,6 +7,7 @@ import (
 	"github.com/shidoh/wgfleet/internal/agent/reconcile/reconciletest"
 	"github.com/shidoh/wgfleet/internal/agent/wgiface"
 	"github.com/shidoh/wgfleet/internal/domain"
+	"github.com/shidoh/wgfleet/internal/egress"
 	"github.com/shidoh/wgfleet/internal/wg"
 )
 
@@ -40,6 +41,17 @@ func TestAnExitServiceIsRetriedUntilItHasLoadedItsConfig(t *testing.T) {
 			p.dump = func(string) ([]wg.DumpPeer, bool) { return nil, false }
 			after := before
 			after.WGServer.MTU = before.WGServer.MTU - 20
+			return reconciletest.ServiceCase{Host: h, Planner: p, Before: before, After: after}
+		},
+		"wgcf": func(t *testing.T) reconciletest.ServiceCase {
+			dir := t.TempDir()
+			p := warpPlanner{path: filepath.Join(dir, "wgcf.conf"), dir: dir, warp: &egress.WARPConfig{
+				PrivateKey: "priv", PeerPublicKey: "pub", Endpoint: "192.0.2.9:2408", Address4: "172.16.0.2/32"}}
+			h := reconciletest.NewHost(t, p.path)
+			p.up = h.Up
+			before := domain.NodeSpec{EgressChain: []domain.EgressMethod{domain.EgressWARP}, WARPMTU: 1400}
+			after := before
+			after.WARPMTU = 1320
 			return reconciletest.ServiceCase{Host: h, Planner: p, Before: before, After: after}
 		},
 		"lifeline": func(t *testing.T) reconciletest.ServiceCase {
