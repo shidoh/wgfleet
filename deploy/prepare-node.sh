@@ -93,6 +93,19 @@ awg_pkg_versions() {
     END { printf "%s %s\n", (i == "" ? "(none)" : i), (c == "" ? "(none)" : c) }'
 }
 
+# awg_pkgs_configured — does dpkg call every AmneziaWG package fully installed?
+#
+# apt reports the new version as "Installed" even when the package's DKMS build
+# failed and left it half-configured, so the version alone does not prove there is
+# a module. Status-Status, not the full Status: the agent's hold turns that one
+# into "hold ok installed".
+awg_pkgs_configured() {
+  local pkg
+  for pkg in $AWG_PKGS; do
+    [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" = installed ] || return 1
+  done
+}
+
 # awg_install — the module + tools as ONE apt transaction, held or not.
 #
 # --allow-change-held-packages is not optional. The agent pins these three
@@ -120,17 +133,29 @@ awg_install() {
 # rebuilds the PPA from master without bumping MODULE_VERSION, so two different
 # builds routinely both say "3.1.20260812". Judging by that string kept the old
 # code loaded after a successful package upgrade.
+#
+# No srcversion on disk means there is nothing to swap in: the DKMS build failed or
+# was skipped for this kernel. The loaded module is then the only one the node has,
+# so stop before unloading it.
 awg_reload() {
   local loaded ondisk out
   loaded=$(cat /sys/module/amneziawg/srcversion 2>/dev/null || echo none)
-  ondisk=$(modinfo -F srcversion amneziawg 2>/dev/null || echo unknown)
+  ondisk=$(modinfo -F srcversion amneziawg 2>/dev/null || true)
+  if [ -z "$ondisk" ]; then
+    die "no usable amneziawg module on disk for kernel $(uname -r) — nothing was unloaded (loaded srcversion: $loaded). Install linux-headers-$(uname -r), run 'dkms install amneziawg/1.0.0 -k $(uname -r)', then run this command again (DKMS log: /var/lib/dkms/amneziawg/1.0.0/build/make.log)"
+  fi
   if [ "$loaded" = "$ondisk" ]; then
     info "loaded module already matches disk (srcversion $loaded) — no reload needed"
     return 0
   fi
   warn "reloading amneziawg (srcversion $loaded -> $ondisk): every AWG interface on this node goes down for a few seconds until the agent rebuilds it"
   out=$(modprobe -r amneziawg 2>&1) || die "could not unload amneziawg: ${out:-no output} — reboot to pick up the new module"
-  out=$(modprobe amneziawg 2>&1) || die "new amneziawg module failed to load: ${out:-no output}"
+  out=$(modprobe amneziawg 2>&1) || die "new amneziawg module failed to load: ${out:-no output}
+  The old module is already unloaded: all AmneziaWG tunnels on this node are down.
+  See why with 'dmesg | tail', then rebuild the module and load it:
+      apt-get install -y --reinstall --allow-change-held-packages amneziawg-dkms
+      modprobe amneziawg
+  The agent rebuilds the interfaces on its next pass once the module is loaded."
   # Interfaces the agent renders come back on its next pass.
 }
 
@@ -142,7 +167,9 @@ awg_state() {
     "$(awg --version 2>/dev/null || echo none)"
 }
 
-if [ "$UPGRADE_AWG" = 1 ]; then
+# awg_upgrade — the whole of --upgrade-awg: newest packages, then the module swap.
+awg_upgrade() {
+  local installed candidate
   log "upgrading AmneziaWG module + tools to the newest PPA build"
   info "before: $(awg_state)"
   if ! grep -rqs "amnezia/ppa" /etc/apt/sources.list.d/; then
@@ -150,15 +177,23 @@ if [ "$UPGRADE_AWG" = 1 ]; then
   else
     apt-get update -y
   fi
-  read -r AWG_INSTALLED AWG_CANDIDATE <<<"$(awg_pkg_versions)"
-  if [ "$AWG_INSTALLED" = "$AWG_CANDIDATE" ]; then
-    log "amneziawg-dkms already at the newest PPA build ($AWG_INSTALLED)"
-  else
-    info "amneziawg-dkms: $AWG_INSTALLED -> $AWG_CANDIDATE"
+  read -r installed candidate <<<"$(awg_pkg_versions)"
+  if [ "$installed" != "$candidate" ]; then
+    info "amneziawg-dkms: $installed -> $candidate"
     awg_install
+  elif ! awg_pkgs_configured; then
+    # apt-get install also finishes a half-configured package, which builds again.
+    warn "amneziawg-dkms $installed is not fully installed (an earlier DKMS build failed?) — installing it again"
+    awg_install
+  else
+    log "amneziawg-dkms already at the newest PPA build ($installed)"
   fi
   awg_reload
   info "after:  $(awg_state)"
+}
+
+if [ "$UPGRADE_AWG" = 1 ]; then
+  awg_upgrade
 elif module_loaded amneziawg; then
   log "AmneziaWG kernel module already loaded — skipping DKMS build"
   info "version: $(modinfo -F version amneziawg 2>/dev/null || echo unknown)   kernel: $(uname -r)"
