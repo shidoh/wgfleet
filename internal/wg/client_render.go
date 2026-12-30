@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/shidoh/wgfleet/internal/domain"
 )
@@ -60,6 +61,10 @@ func RenderClientInterface(in ClientInterfaceInput) (string, error) {
 		addr += ", " + v6
 	}
 
+	if err := refuseControl(confValue{"private key", in.PrivateKey}, confValue{"address", addr}); err != nil {
+		return "", err
+	}
+
 	var b strings.Builder
 	b.WriteString("[Interface]\n")
 	fmt.Fprintf(&b, "PrivateKey = %s\n", in.PrivateKey)
@@ -78,6 +83,9 @@ func RenderClientInterface(in ClientInterfaceInput) (string, error) {
 		if err := validateForBackend(*in.Spec.AWG, in.Spec.ResolvedBackend()); err != nil {
 			return "", fmt.Errorf("wg render: client interface: %w", err)
 		}
+		if err := refuseControl(awgValues(*in.Spec.AWG)...); err != nil {
+			return "", err
+		}
 		writeAWG(&b, *in.Spec.AWG)
 	}
 
@@ -87,6 +95,10 @@ func RenderClientInterface(in ClientInterfaceInput) (string, error) {
 		}
 		if p.Address == "" {
 			return "", fmt.Errorf("wg render: client %q has no address", p.Name)
+		}
+		if err := refuseControl(confValue{"client name", p.Name}, confValue{"client public key", p.PublicKey},
+			confValue{"client preshared key", p.PresharedKey}, confValue{"client address", p.Address}); err != nil {
+			return "", fmt.Errorf("client %q: %w", p.Name, err)
 		}
 		b.WriteString("\n[Peer]\n")
 		if p.Name != "" {
@@ -208,8 +220,20 @@ func RenderClientConfig(in ClientConfigInput) (string, error) {
 		// native IPv6 — the block would look configured and do nothing.
 		addr += ", " + v6
 	}
+	dns := strings.Join(in.Spec.DNS, ", ")
+	allowed := in.Spec.AllowedIPs
+	if len(allowed) == 0 {
+		allowed = []string{"0.0.0.0/0"}
+	}
+	allowedIPs := strings.Join(allowed, ", ")
+	if err := refuseControl(confValue{"private key", in.Client.PrivateKey}, confValue{"address", addr},
+		confValue{"DNS", dns}, confValue{"server public key", in.ServerPublicKey},
+		confValue{"preshared key", in.Client.PresharedKey}, confValue{"allowed IPs", allowedIPs},
+		confValue{"endpoint", in.Endpoint}); err != nil {
+		return "", err
+	}
 	fmt.Fprintf(&b, "Address = %s\n", addr)
-	if dns := strings.Join(in.Spec.DNS, ", "); dns != "" {
+	if dns != "" {
 		fmt.Fprintf(&b, "DNS = %s\n", dns)
 	}
 	if in.Spec.MTU > 0 {
@@ -220,6 +244,9 @@ func RenderClientConfig(in ClientConfigInput) (string, error) {
 		return "", err
 	}
 	if params != nil {
+		if err := refuseControl(awgValues(*params)...); err != nil {
+			return "", err
+		}
 		writeAWG(&b, *params)
 	}
 
@@ -228,14 +255,43 @@ func RenderClientConfig(in ClientConfigInput) (string, error) {
 	if in.Client.PresharedKey != "" {
 		fmt.Fprintf(&b, "PresharedKey = %s\n", in.Client.PresharedKey)
 	}
-	allowed := in.Spec.AllowedIPs
-	if len(allowed) == 0 {
-		allowed = []string{"0.0.0.0/0"}
-	}
-	fmt.Fprintf(&b, "AllowedIPs = %s\n", strings.Join(allowed, ", "))
+	fmt.Fprintf(&b, "AllowedIPs = %s\n", allowedIPs)
 	fmt.Fprintf(&b, "Endpoint = %s\n", in.Endpoint)
 	fmt.Fprintf(&b, "PersistentKeepalive = %d\n", ClientKeepaliveFor(in.Spec.Keepalive, in.Client.ID))
 	return b.String(), nil
+}
+
+// confValue is one value about to be written into a config, with the name an
+// error gives it.
+type confValue struct{ name, value string }
+
+// refuseControl is the last check before a value is written. The format is one
+// directive per line and has no escaping, so a value holding a line break adds a
+// directive of its own, and awg-quick runs some of those as root on the machine
+// that imports the file. Every source of a value is checked where it enters; this
+// is what holds when one of those checks is missing. The error names the value
+// without repeating it: it may be a key.
+func refuseControl(values ...confValue) error {
+	for _, v := range values {
+		if strings.ContainsFunc(v.value, unicode.IsControl) {
+			return fmt.Errorf("wg render: %s contains a control character", v.name)
+		}
+	}
+	return nil
+}
+
+// awgValues lists the free-text values writeAWG writes; the rest are numbers.
+func awgValues(p domain.AWGParams) []confValue {
+	return []confValue{
+		{"I1", p.Local.I1}, {"I2", p.Local.I2}, {"I3", p.Local.I3}, {"I4", p.Local.I4}, {"I5", p.Local.I5},
+		{"header protection key", p.Shared.HeaderProtectionKey},
+		{"content padding", p.Shared.ContentPaddingAddition},
+		{"rekey after time", p.Shared.RekeyAfterTime},
+		{"rekey timeout", p.Shared.RekeyTimeout},
+		{"reject after time", p.Shared.RejectAfterTime},
+		{"keepalive timeout", p.Shared.KeepaliveTimeout},
+		{"max handshake attempts", p.Shared.MaxHandshakeAttempts},
+	}
 }
 
 // clientInterfaceAddress renders the master's own address as "ip/prefixlen",

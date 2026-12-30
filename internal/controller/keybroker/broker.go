@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -1072,8 +1073,8 @@ func (b *Broker) renderMasterSpec(ctx context.Context, master config.MasterConfi
 		}
 		// Only an exit that runs blocky answers on its mgmt address; listing one
 		// that does not hands the resolver an upstream that times out every query.
-		if exit.DNSFilter && exitNode.MgmtAddr != "" {
-			dnsUpstreams = append(dnsUpstreams, exitNode.MgmtAddr)
+		if addr := exitMgmtAddr(exit, exitNode); exit.DNSFilter && addr != "" {
+			dnsUpstreams = append(dnsUpstreams, addr)
 		}
 	}
 
@@ -1549,11 +1550,27 @@ func (b *Broker) clientResolvers(ctx context.Context, master config.MasterConfig
 		if !exit.DNSFilter {
 			continue
 		}
-		if node, _, err := b.lookupPubKey(ctx, exit.Name); err == nil && node.MgmtAddr != "" {
-			dns = append(dns, node.MgmtAddr)
+		// A failed read leaves a zero node: the manifest's address still stands.
+		node, _, _ := b.lookupPubKey(ctx, exit.Name)
+		if addr := exitMgmtAddr(exit, node); addr != "" {
+			dns = append(dns, addr)
 		}
 	}
 	return dns
+}
+
+// exitMgmtAddr is the address an exit's resolver is reached at: the manifest's
+// mgmt_addr when it gives one, else what the node reported, else "".
+//
+// The reported value is the node's own word and is written into end users'
+// configs, so anything but a bare IP is skipped, a row stored before Register
+// checked it included. Clients, the master's resolver and the exit's own bind all
+// ask here: with two answers clients would query an address nothing listens on.
+func exitMgmtAddr(exit config.ExitConfig, node domain.Node) string {
+	if addr, ok := firstIPLiteral(strings.TrimSpace(exit.MgmtAddr), node.MgmtAddr); ok {
+		return addr.String()
+	}
+	return ""
 }
 
 // composeSpec assembles the master's container-stack desired state. Client DNS
@@ -1595,7 +1612,7 @@ func (b *Broker) renderDNS(ctx context.Context, exit config.ExitConfig) domain.D
 	}
 	return domain.DNSFilterSpec{
 		Enabled:  true,
-		MgmtAddr: node.MgmtAddr, // mgmt/ZT address only, never public
+		MgmtAddr: exitMgmtAddr(exit, node), // mgmt/ZT address only, never public
 		Ports: domain.DNSPorts{
 			DNS:   d.Ports.DNS,
 			TLS:   d.Ports.TLS,
@@ -1727,11 +1744,17 @@ func (b *Broker) masterDirectCIDRs(m config.MasterConfig) []string {
 // address end users dial, and ssh.host is often the management overlay (the
 // documented workaround for a black-holed direct path) — clientcfg.EndpointHost
 // refuses it for the same reason, and it must not sneak in through here.
+//
+// The stored value may be the node's own report, so it counts only when it is an
+// address or a name.
 func masterEndpointHost(m config.MasterConfig, node domain.Node) string {
 	if m.PublicIP != "" {
 		return m.PublicIP
 	}
-	return node.PublicIP
+	if domain.ValidHost(node.PublicIP) {
+		return node.PublicIP
+	}
+	return ""
 }
 
 // masterRoutableIP resolves the master's address for the KERNEL: the exit's
@@ -1750,10 +1773,11 @@ func masterRoutableIP(m config.MasterConfig, node domain.Node) (netip.Addr, bool
 
 // firstIPLiteral returns the first candidate that parses as an IP address.
 // Empty candidates and DNS names are skipped rather than fatal, so one unusable
-// source does not cost a node the address another source has.
+// source does not cost a node the address another source has. So is an address
+// with a zone (see domain.ParseBareIP).
 func firstIPLiteral(cands ...string) (netip.Addr, bool) {
 	for _, c := range cands {
-		if addr, err := netip.ParseAddr(c); err == nil {
+		if addr, ok := domain.ParseBareIP(c); ok {
 			return addr, true
 		}
 	}

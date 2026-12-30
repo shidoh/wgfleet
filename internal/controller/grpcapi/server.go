@@ -57,6 +57,11 @@ type Service struct {
 	// a standing failure is one line and not one every reconcile interval.
 	renderMu     sync.Mutex
 	renderFailed map[string]string
+
+	// badAddr remembers, per node and field, the last unusable address that was
+	// logged, for the same reason.
+	badAddrMu sync.Mutex
+	badAddr   map[addrField]string
 }
 
 var _ pb.NodeServiceServer = (*Service)(nil)
@@ -141,14 +146,18 @@ func (s *Service) Register(ctx context.Context, req *pb.RegisterRequest) (*pb.Re
 	before := node
 
 	node.Role = role
-	if req.GetPublicIp() != "" {
-		node.PublicIP = req.GetPublicIp()
+	// Both addresses end up in configs rendered for other machines, end users'
+	// among them. An unusable one is ignored rather than refused: a wrong address
+	// in one agent's config must not take its node out of the fleet.
+	if v := req.GetPublicIp(); s.usableAddr(nodeID, "public_ip", v, domain.ValidHost(v)) {
+		node.PublicIP = v
 	}
 	if req.GetRegion() != "" {
 		node.Region = req.GetRegion()
 	}
-	if req.GetMgmtAddr() != "" {
-		node.MgmtAddr = req.GetMgmtAddr()
+	_, bareIP := domain.ParseBareIP(req.GetMgmtAddr())
+	if v := req.GetMgmtAddr(); s.usableAddr(nodeID, "mgmt_addr", v, bareIP) {
+		node.MgmtAddr = v
 	}
 	node.AgentVersion = agentVersion
 	node.WireVersion = wire
