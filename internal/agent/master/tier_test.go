@@ -32,6 +32,7 @@ func (s testSelector) active(primary, reserve []string) bool {
 func newTestSelector(p memberProbe) testSelector {
 	s := NewTierSelector(nil)
 	s.now = func() time.Time { return time.Unix(0, 0) }
+	s.sweepWidth = 1 // the probes below count calls without a lock
 	return testSelector{TierSelector: s, probe: p}
 }
 
@@ -243,9 +244,9 @@ func TestTierRecordsStandbyHealth(t *testing.T) {
 	}
 }
 
-// A reserve that carries traffic is judged like any active tier: every pass, so that
-// its death is noticed, but only up to its first usable member, not in full sweeps.
-func TestTierChecksTheActiveReserveWithoutSweepingIt(t *testing.T) {
+// A reserve that carries traffic is judged like any active tier: every member, every
+// pass, because clients can be on any of them.
+func TestTierChecksEveryMemberOfTheActiveReserve(t *testing.T) {
 	hits := map[string]int{}
 	table := map[string][2]int{"vn1": {0, 4}, "vn2": {0, 4}, "1cnode004": {4, 4}, "exit-nl-1": {4, 4}}
 	s := newTestSelector(countingProbe(table, hits))
@@ -261,8 +262,8 @@ func TestTierChecksTheActiveReserveWithoutSweepingIt(t *testing.T) {
 	for range 6 {
 		s.active(primary, tier)
 	}
-	if got := hits["1cnode004"] + hits["exit-nl-1"] - before; got != 6 {
-		t.Fatalf("the active reserve was probed %d times in 6 passes, want one member per pass", got)
+	if got := hits["1cnode004"] + hits["exit-nl-1"] - before; got != 12 {
+		t.Fatalf("the two exits of the active reserve were probed %d times in 6 passes, want 12", got)
 	}
 }
 
@@ -303,35 +304,22 @@ func TestTierStreaksSurviveAcrossPasses(t *testing.T) {
 	}
 }
 
-// The early exit keeps a healthy tier cheap, but a fixed start index made
-// members[0] absorb every probe forever: the first member takes several times the
-// samples of its peers, and only it shows latency spread. Probing must rotate.
-func TestTierProbeLoadRotatesAcrossMembers(t *testing.T) {
-	hits := map[string]int{}
-	table := map[string][2]int{"vn1": {4, 4}, "vn2": {4, 4}, "1cnode004": {4, 4}}
-	s := newTestSelector(countingProbe(table, hits))
-	for range 10 {
-		s.active(primary, reserve)
-	}
-	if hits["vn1"] == 0 || hits["vn2"] == 0 {
-		t.Fatalf("both primary members must be sampled, got vn1=%d vn2=%d", hits["vn1"], hits["vn2"])
-	}
-	// Neither may carry more than ~2x the other's share.
-	hi, lo := max(hits["vn1"], hits["vn2"]), min(hits["vn1"], hits["vn2"])
-	if hi > lo*2 {
-		t.Fatalf("probe load is lopsided: vn1=%d vn2=%d", hits["vn1"], hits["vn2"])
-	}
-}
-
-// Rotation must not cost the early exit — a healthy tier still stops at one member.
-func TestTierHealthyTierStillProbesOnlyOneMember(t *testing.T) {
-	hits := map[string]int{}
-	table := map[string][2]int{"vn1": {4, 4}, "vn2": {4, 4}, "1cnode004": {4, 4}}
-	s := newTestSelector(countingProbe(table, hits))
-	s.warmEvery = 0 // isolate the decision probe from the warm probe
-	s.active(primary, reserve)
-	if got := hits["vn1"] + hits["vn2"]; got != 1 {
-		t.Fatalf("healthy tier probed %d members, want 1 (early exit)", got)
+// The exit gate needs a result for every exit, every pass: an exit under a block is
+// noticed only if somebody asks it, and the first good answer comes from another one.
+func TestTierProbesEveryMemberEveryPass(t *testing.T) {
+	for name, res := range map[string][]string{"with a reserve": reserve, "no reserve": nil} {
+		t.Run(name, func(t *testing.T) {
+			hits := map[string]int{}
+			table := map[string][2]int{"vn1": {4, 4}, "vn2": {0, 4}, "1cnode004": {4, 4}}
+			s := newTestSelector(countingProbe(table, hits))
+			for range 10 {
+				s.active(primary, res)
+			}
+			// The dead one was asked again the first time it failed.
+			if hits["vn1"] != 10 || hits["vn2"] != 11 {
+				t.Errorf("vn1 probed %d times, vn2 %d, in 10 passes", hits["vn1"], hits["vn2"])
+			}
+		})
 	}
 }
 
@@ -376,123 +364,6 @@ func TestTierRecoveryFromStarvationUsesHysteresis(t *testing.T) {
 	}
 	if s.active(primary, reserve) {
 		t.Fatal("must fail back once the recovery streak is met")
-	}
-}
-
-// The whole point of the multi-destination probe is that it is stricter than the
-// check mihomo's own group runs (one lightweight URL, every `interval`). Both
-// write the SAME state: `GET /proxies/{name}/delay` is not a read — it records the
-// result and flips the proxy's `alive` flag, which is what removes a member from a
-// load-balance group.
-//
-// So the two criteria fight over one flag. Ours evicts a censored or dead exit;
-// mihomo's weaker check puts it straight back within the interval. "Failed
-// multi-destination probe" verdicts were undone rather than sustained,
-// because the early exit below meant we often did not probe that member again for
-// several passes. A broken exit therefore MIGRATED in and out of rotation instead
-// of staying out of it.
-//
-// Re-probing every held-out member on every pass is what makes our verdict stick:
-// a failing probe re-writes the flag, so mihomo's revival survives at most one
-// interval instead of half the time.
-func TestHeldOutExitIsReprobedEveryPass(t *testing.T) {
-	hits := map[string]int{}
-	table := map[string][2]int{"vn1": {4, 4}, "vn2": {0, 4}}
-	s := newTestSelector(countingProbe(table, hits))
-	s.warmEvery = 0 // isolate the decision probe from the warm probe
-
-	const passes = 6
-	for range passes {
-		s.active(primary, reserve)
-	}
-
-	// vn2 cannot be probed on the very first pass if rotation started at vn1 and
-	// vn1 answered, so allow one pass of slack — but no more.
-	if hits["vn2"] < passes-1 {
-		t.Fatalf("a held-out exit was probed %d times in %d passes; it must be re-probed "+
-			"EVERY pass, or mihomo's own weaker check revives it and the exit flaps",
-			hits["vn2"], passes)
-	}
-}
-
-// The hold is a watch window, not a quarantine: once the exit answers again our
-// probe writes `alive` back itself, so recovery must not need an operator. What
-// the window buys is that we keep sampling it every pass for a little longer,
-// rather than dropping it back into the rotating scan on its first good answer.
-func TestHeldOutExitReturnsToRotationAfterCleanPasses(t *testing.T) {
-	table := map[string][2]int{"vn1": {0, 4}, "vn2": {0, 4}}
-	s := newTestSelector(fixedProbe(table))
-	s.minHold = 0
-
-	s.active(primary, reserve)
-	if len(s.heldOut) != len(primary) {
-		t.Fatalf("every failing member must be held out, held = %v", s.heldOut)
-	}
-
-	table["vn1"] = [2]int{4, 4}
-	table["vn2"] = [2]int{4, 4}
-	for range defaultHoldRecover {
-		s.active(primary, reserve)
-	}
-	if len(s.heldOut) != 0 {
-		t.Fatalf("a recovered exit must return to the normal rotation, still held: %v", s.heldOut)
-	}
-}
-
-// An unreachable Clash API is not evidence about the exit. It must neither hold a
-// member out nor release one that is already held — the same rule the tier
-// decision already follows, applied to the per-member verdict.
-func TestBlindProbeNeitherHoldsNorReleases(t *testing.T) {
-	table := map[string][2]int{"vn1": {0, 4}, "vn2": {0, 4}}
-	s := newTestSelector(fixedProbe(table))
-	s.active(primary, reserve)
-	if len(s.heldOut) != len(primary) {
-		t.Fatalf("setup: expected both members held, got %v", s.heldOut)
-	}
-
-	blind := newTestSelector(fixedProbe(nil))
-	blind.active(primary, reserve)
-	if len(blind.heldOut) != 0 {
-		t.Fatalf("a blind probe must not hold anything out, got %v", blind.heldOut)
-	}
-
-	// Now make every probe blind for the selector that IS holding members.
-	s.probe = fixedProbe(nil)
-	for range defaultHoldRecover + 2 {
-		s.active(primary, reserve)
-	}
-	if len(s.heldOut) != len(primary) {
-		t.Fatalf("blind passes must not release a held-out exit, held = %v", s.heldOut)
-	}
-}
-
-// The held-out verdict lives only in this selector's memory. mihomo's own view
-// (exported by the controller as wgfleet_exit_tunnel_alive) shows the EFFECT — an
-// exit out of the load balancer — but never the cause, and the cause is what an
-// operator needs at 4am. Rotation() is what the agent turns into a metric.
-func TestRotationReportsTheActiveTierAndItsHeldOutMembers(t *testing.T) {
-	table := map[string][2]int{"vn1": {4, 4}, "vn2": {0, 4}, "1cnode004": {4, 4}}
-	s := newTestSelector(fixedProbe(table))
-
-	// Two passes: the first may stop at vn1 by rotation, the second reaches vn2.
-	s.active(primary, reserve)
-	s.active(primary, reserve)
-
-	rot := s.Rotation()
-	if len(rot) != len(primary) {
-		t.Fatalf("rotation must cover exactly the tier carrying traffic, got %v", rot)
-	}
-	if rot["vn2"] != true {
-		t.Errorf("vn2 fails 0/4 destinations and must read as held out, got %v", rot)
-	}
-	if rot["vn1"] != false {
-		t.Errorf("vn1 is healthy and must read as in rotation, got %v", rot)
-	}
-	// A reserve member is not in the group at all, so "held out" is meaningless for
-	// it — reporting one would invite an alert on an exit that carries no traffic
-	// by design.
-	if _, ok := rot["1cnode004"]; ok {
-		t.Errorf("the idle reserve tier must not appear in rotation, got %v", rot)
 	}
 }
 
@@ -632,90 +503,6 @@ func TestStandbyTransportForgetsExitsThatNoLongerHaveOne(t *testing.T) {
 	}
 }
 
-// Rotation() answers "is this exit held out"; an operator looking at the console
-// needs the two facts that follow from it — how many destinations answered, and
-// how long the spell has been running. Both are already known at the moment the
-// verdict is taken; until now they were dropped on the floor and survived only in
-// the journal, which is why a held-out exit read as an unexplained "not carrying".
-func TestRotationVerdictsCarryTheProbeResultAndWhenTheHoldBegan(t *testing.T) {
-	table := map[string][2]int{"vn1": {4, 4}, "vn2": {0, 4}, "1cnode004": {4, 4}}
-	s := newTestSelector(fixedProbe(table))
-	clock := time.Unix(1000, 0)
-	s.now = func() time.Time { return clock }
-
-	// Two passes: the first may stop at vn1 by rotation, the second reaches vn2.
-	s.active(primary, reserve)
-	s.active(primary, reserve)
-
-	v := s.RotationVerdicts()
-	if len(v) != len(primary) {
-		t.Fatalf("verdicts must cover exactly the tier carrying traffic, got %v", v)
-	}
-	vn2 := v["vn2"]
-	if !vn2.HeldOut {
-		t.Errorf("vn2 fails 0/4 destinations and must read as held out, got %+v", vn2)
-	}
-	if vn2.Reachable != 0 || vn2.Probed != 4 {
-		t.Errorf("the verdict must carry the probe result that produced it, got %+v", vn2)
-	}
-	if !vn2.Since.Equal(clock) {
-		t.Errorf("the hold must be stamped with the time it began, got %+v", vn2)
-	}
-	if vn1 := v["vn1"]; vn1.HeldOut {
-		t.Errorf("vn1 is healthy and must not read as held out, got %+v", vn1)
-	}
-}
-
-// The stamp is when the spell BEGAN, not when it was last re-confirmed. A clock
-// that restarted on every failing pass would report "held out for 30 seconds"
-// forever, which is precisely the reading that makes an operator wait it out.
-func TestRotationVerdictKeepsTheStartOfTheSpellAcrossPasses(t *testing.T) {
-	// vn2 stays healthy so the tier remains usable and no failover moves the
-	// rotation out from under the assertion.
-	s := newTestSelector(fixedProbe(map[string][2]int{"vn1": {0, 4}, "vn2": {4, 4}}))
-	clock := time.Unix(1000, 0)
-	s.now = func() time.Time { return clock }
-
-	// The scan starts at a rotating offset, so give it enough passes to reach vn1.
-	for range 3 {
-		s.active(primary, reserve)
-	}
-	began := s.RotationVerdicts()["vn1"].Since
-	if began.IsZero() {
-		t.Fatal("a held-out member must be stamped on the pass that held it out")
-	}
-
-	clock = clock.Add(9 * time.Minute)
-	s.active(primary, reserve)
-	s.active(primary, reserve)
-	if got := s.RotationVerdicts()["vn1"].Since; !got.Equal(began) {
-		t.Errorf("a still-failing member keeps the start of its spell: began %v, got %v", began, got)
-	}
-}
-
-// A member that comes back must stop reporting a hold: the console reads these
-// fields directly, and a stale "held out since" on a carrying exit is a lie in
-// the one place an operator goes to check.
-func TestRotationVerdictClearsWhenTheMemberRecovers(t *testing.T) {
-	table := map[string][2]int{"vn1": {0, 4}, "vn2": {4, 4}}
-	s := newTestSelector(fixedProbe(table))
-	for range 3 {
-		s.active(primary, reserve)
-	}
-	if !s.RotationVerdicts()["vn1"].HeldOut {
-		t.Fatal("expected vn1 held out after a failing pass")
-	}
-
-	table["vn1"] = [2]int{4, 4}
-	for range defaultHoldRecover {
-		s.active(primary, reserve)
-	}
-	v := s.RotationVerdicts()["vn1"]
-	if v.HeldOut || !v.Since.IsZero() {
-		t.Errorf("a recovered member must carry no hold, got %+v", v)
-	}
-}
-
 // The warm probe of the idle reserve tier knew which member failed and threw the
 // name away, reporting only "1 of 3 usable". An aggregate cannot be acted on: the
 // alert only fires when EVERY reserve member is dead, and until then the console
@@ -781,23 +568,30 @@ func budgetProbe(table map[string][2]int, n int) memberProbe {
 	}
 }
 
+// markDown makes the last probe of these members a failure.
+func (s *testSelector) markDown(members ...string) {
+	for _, m := range members {
+		s.record(m, 0, 4)
+	}
+}
+
 func (s *testSelector) budgetedPass(table map[string][2]int, n int, primary, reserve []string) bool {
 	s.probe = budgetProbe(table, n)
 	return s.active(primary, reserve)
 }
 
-// Two dead, held-out members (both transports of one exit) each burn a full
+// Two dead members (both transports of one exit) each burn a full
 // probe timeout every pass. If the phase budget runs out on them, the healthy
 // member is never asked and the pass counts as "primary unusable" — so the
 // recovery streak resets every minute or two and the fleet sits on the reserve.
-func TestDeadHeldMembersDoNotStarveAHealthyOne(t *testing.T) {
+func TestDeadMembersDoNotStarveAHealthyOne(t *testing.T) {
 	members := []string{"vn0", "vn0-reality", "vn1", "vn2"}
 	table := map[string][2]int{"vn0": {0, 4}, "vn0-reality": {0, 4}, "vn1": {4, 4}, "vn2": {0, 4}}
 	s := newTestSelector(nil)
 	s.warmEvery = 0
 	s.minHold = 0
 	s.reserveActive = true
-	s.heldOut = map[string]holdRecord{"vn0": {}, "vn0-reality": {}, "vn2": {}}
+	s.markDown("vn0", "vn0-reality", "vn2")
 
 	for i := range s.recoverStreak {
 		// Two attempts per pass: exactly what two dead members' timeouts leave room for.
@@ -819,7 +613,7 @@ func TestUnprobedMemberIsNotCountedAsDown(t *testing.T) {
 	s := newTestSelector(nil)
 	s.warmEvery = 0
 	s.minHold = 0
-	s.heldOut = map[string]holdRecord{"vn0": {}, "vn0-reality": {}}
+	s.markDown("vn0", "vn0-reality")
 
 	for i := range 10 {
 		if s.budgetedPass(table, 2, members, reserve) {
@@ -829,8 +623,8 @@ func TestUnprobedMemberIsNotCountedAsDown(t *testing.T) {
 }
 
 // The other side of the same rule: a tier that really is dead must still fail over
-// when the budget cannot cover every member in one pass. Held-out members keep
-// their verdict when skipped, so the tier becomes fully known within a pass or two.
+// when the budget cannot cover every member in one pass. Members known to be down keep
+// that verdict when skipped, so the tier becomes fully known within a pass or two.
 func TestDeadTierStillFailsOverWhenBudgetCannotCoverIt(t *testing.T) {
 	members := []string{"vn0", "vn0-reality", "vn1", "vn2"}
 	table := map[string][2]int{"vn0": {0, 4}, "vn0-reality": {0, 4}, "vn1": {0, 4}, "vn2": {0, 4}}
@@ -846,13 +640,13 @@ func TestDeadTierStillFailsOverWhenBudgetCannotCoverIt(t *testing.T) {
 	t.Fatalf("a dead tier did not fail over within %d passes", s.failStreak+2)
 }
 
-// Held-out members standing in for a blind member must not turn an unreachable
+// Members known to be down standing in for a blind pass must not turn an unreachable
 // Clash API into a failover: with nothing observed this pass, nothing is known.
-func TestBlindPassWithHeldMembersHoldsTheDecision(t *testing.T) {
+func TestBlindPassWithDeadMembersHoldsTheDecision(t *testing.T) {
 	s := newTestSelector(fixedProbe(nil))
 	s.warmEvery = 0
 	s.minHold = 0
-	s.heldOut = map[string]holdRecord{"vn1": {}, "vn2": {}}
+	s.markDown("vn1", "vn2")
 	for i := range 5 {
 		if s.active(primary, reserve) {
 			t.Fatalf("pass %d: failed over on a blind pass", i)
@@ -863,18 +657,18 @@ func TestBlindPassWithHeldMembersHoldsTheDecision(t *testing.T) {
 	}
 }
 
-// After exits move from AWG to REALITY the selector must not keep holding the AWG
+// After exits move from AWG to REALITY the selector must not keep results for the AWG
 // proxy names, which are no longer in any tier and are never probed again.
-func TestHeldOutForgetsMembersThatLeaveTheTiers(t *testing.T) {
+func TestSamplesForgetMembersThatLeaveTheTiers(t *testing.T) {
 	s := newTestSelector(fixedProbe(map[string][2]int{"vn1": {0, 4}, "vn1-reality": {4, 4}}))
 	s.warmEvery = 0
 	s.active([]string{"vn1"}, reserve)
-	if _, held := s.heldOut["vn1"]; !held {
-		t.Fatalf("setup: vn1 must be held, got %v", s.heldOut)
+	if !s.knownDown("vn1") {
+		t.Fatalf("setup: vn1 must be known to be down, got %v", s.samples)
 	}
 	s.active([]string{"vn1-reality"}, reserve)
-	if _, held := s.heldOut["vn1"]; held {
-		t.Fatalf("vn1 left every tier but is still held: %v", s.heldOut)
+	if _, kept := s.samples["vn1"]; kept {
+		t.Fatalf("vn1 left every tier but is still remembered: %v", s.samples)
 	}
 }
 
@@ -896,58 +690,41 @@ func sequenceProbe(seq map[string][][2]int, hits map[string]int) memberProbe {
 	}
 }
 
-// One client's download can fill a master's link, so a single probe of an exit
-// reaches 1 of 4 destinations and it leaves the rotation — its share of sites moves
-// to another exit and back a minute later. A member that fails once and
-// answers the moment it is asked again was never down; it lost a race with a full
-// queue. The first member sampled in a pass is re-asked before it is held out.
-func TestScoutThatFailsOnceIsReaskedNotHeld(t *testing.T) {
-	hits := map[string]int{}
-	seq := map[string][][2]int{"vn1": {{1, 4}, {4, 4}}, "vn2": {{4, 4}}}
-	s := newTestSelector(sequenceProbe(seq, hits))
-	s.warmEvery = 0
-	s.pass = len(primary) - 1 // the next pass starts its walk at vn1
-
-	if s.active(primary, reserve) {
-		t.Fatal("failed over on a member that answered when asked again")
-	}
-	if _, held := s.heldOut["vn1"]; held {
-		t.Fatalf("vn1 failed once and answered on the re-ask, but was held out: %v", s.heldOut)
-	}
-	if hits["vn1"] != 2 {
-		t.Fatalf("vn1 must be asked exactly twice (sample + re-ask), got %d", hits["vn1"])
-	}
-	if hits["vn2"] != 0 {
-		t.Fatalf("the re-ask answered, so the walk must stop at vn1; vn2 was probed %d times", hits["vn2"])
-	}
-}
-
-// The re-ask must not soften a real failure: a member that fails both times is
-// held out in the same pass, exactly as before.
-func TestScoutThatFailsTheReaskIsHeld(t *testing.T) {
-	hits := map[string]int{}
-	seq := map[string][][2]int{"vn1": {{0, 4}}, "vn2": {{4, 4}}}
-	s := newTestSelector(sequenceProbe(seq, hits))
-	s.warmEvery = 0
-	s.pass = len(primary) - 1
-
-	s.active(primary, reserve)
-	if _, held := s.heldOut["vn1"]; !held {
-		t.Fatalf("vn1 failed the sample and the re-ask but was not held: %v", s.heldOut)
-	}
-	if hits["vn1"] != 2 {
-		t.Fatalf("vn1 must be asked twice before being held, got %d", hits["vn1"])
-	}
-}
-
-// A blind re-ask (the phase budget ran out) is not evidence the member recovered:
-// judge it on the sample that was actually taken.
-func TestBlindReaskJudgesOnTheFirstSample(t *testing.T) {
-	s := newTestSelector(nil)
-	s.warmEvery = 0
-	s.pass = len(primary) - 1
-	s.budgetedPass(map[string][2]int{"vn1": {0, 4}, "vn2": {4, 4}}, 1, primary, reserve)
-	if _, held := s.heldOut["vn1"]; !held {
-		t.Fatalf("a failed sample with a blind re-ask must still hold the member: %v", s.heldOut)
+// One client's download can fill a master's link, so that every exit misses one probe.
+// Before that counts against the tier, one of them is asked again: a member that
+// answers at once was never down; it lost a race with a full queue.
+func TestTierThatFailsOnceIsReaskedBeforeItCounts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		vn1, vn2   [][2]int
+		budget     int
+		fails      int
+		hits1      int
+		alreadyBad bool
+	}{
+		"answers the re-ask":            {vn1: [][2]int{{1, 4}, {4, 4}}, vn2: [][2]int{{1, 4}}, budget: 9, fails: 0, hits1: 2},
+		"fails the re-ask":              {vn1: [][2]int{{0, 4}}, vn2: [][2]int{{1, 4}}, budget: 9, fails: 1, hits1: 2},
+		"no budget for the re-ask":      {vn1: [][2]int{{0, 4}, {4, 4}}, vn2: [][2]int{{0, 4}}, budget: 1, fails: 0, hits1: 1}, // nor for vn2, so nothing is known
+		"another member works":          {vn1: [][2]int{{0, 4}}, vn2: [][2]int{{4, 4}}, budget: 9, fails: 0, hits1: 2},
+		"was down already, no surprise": {vn1: [][2]int{{0, 4}}, vn2: [][2]int{{0, 4}}, budget: 9, fails: 1, hits1: 1, alreadyBad: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hits, calls := map[string]int{}, 0
+			answer := sequenceProbe(map[string][][2]int{"vn1": tc.vn1, "vn2": tc.vn2}, hits)
+			s := newTestSelector(func(ctx context.Context, name string) (int, int, error) {
+				if calls++; calls > tc.budget {
+					return 0, 0, errors.New("probing phase out of budget")
+				}
+				return answer(ctx, name)
+			})
+			s.warmEvery = 0
+			s.pass = len(primary) - 1 // the next pass starts at vn1
+			if tc.alreadyBad {
+				s.markDown(primary...)
+			}
+			s.active(primary, reserve)
+			if s.consecFail != tc.fails || hits["vn1"] != tc.hits1 {
+				t.Errorf("failed passes = %d, vn1 asked %d times; want %d and %d", s.consecFail, hits["vn1"], tc.fails, tc.hits1)
+			}
+		})
 	}
 }

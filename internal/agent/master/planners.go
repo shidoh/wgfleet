@@ -155,6 +155,9 @@ func Planners(in Input) []reconcile.Planner {
 			privateKey: in.PortalPrivateKey, netnsAttached: in.NetnsAttached, gate: in.Gate},
 		mihomoPlanner{paths: in.Paths, privateKey: in.PrivateKey, portalKey: in.PortalPrivateKey, tier: in.Tier,
 			netnsAttached: in.NetnsAttached, disturbed: in.OnMihomoDisturbed},
+		// Right after the config: the slots it sets are groups of that config, and a
+		// reload that changed the tier needs its exits chosen in the same pass.
+		exitSelectionPlanner{tier: in.Tier, netnsAttached: in.NetnsAttached},
 		masterNATPlanner{path: in.Paths.NFT, v6Path: in.Paths.V6NFT, clientIface: in.ClientInterface,
 			netnsAttached: in.NetnsAttached},
 		dockerfw.NewForwardPlanner(

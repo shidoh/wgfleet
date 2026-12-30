@@ -185,10 +185,12 @@
        because a master is in no rotation and has no verdict to show. An exit with
        no verdict (the idle reserve tier) renders nothing — silence here means
        "nobody judged it", which is not the same as healthy. */}}
-  {{if .HeldOut}}<span class="subbadge held-out" title="The master's multi-destination probe is holding this exit out of the load balancer. This is OUR verdict, stricter than mihomo's single-URL check: the exit's own health checks can all be green while the tunnel to it carries nothing.">
+  {{if .HeldOut}}<span class="subbadge held-out" title="The master's probe reached too few destinations through this exit several times in a row, so new connections go to the other exits. Connections that were already open stay on it until they close. It returns after at least 10 minutes and four good probes in a row. The exit's own health checks can all be green meanwhile: they do not see the path from the master.">
     <span class="led"></span>out of rotation{{if .HeldFor}} {{.HeldFor}}{{end}}{{if .Probes}} · probes {{.Probes}}{{end}}</span>
-  {{else if .Stalled}}<span class="subbadge stalled" title="Still a member of the carrying tier, but the load balancer's last health check through it failed, so it carries no traffic until the next check passes. Not a failover and not our probe's verdict: several failed checks in a row are what take an exit out of rotation.">
+  {{else if .Stalled}}<span class="subbadge stalled" title="Still a member of the carrying tier, but the load balancer's last health check through it failed, so it carries no traffic until the next check passes. Not a failover and not the verdict of the master's own probe: that one reads 'out of rotation'.">
     <span class="led"></span>check failed · paused</span>
+  {{else if .Failing}}<span class="subbadge stalled" title="The master's last probe reached too few destinations through this exit, and new connections still go through it, so some sites may not open. It leaves the rotation after three failed probes in a row, or ten when more than half of the tier would be out. It stays while no other exit does clearly better, or while mihomo does not accept the change.">
+    <span class="led"></span>probe failing · still in use{{if .Probes}} · probes {{.Probes}}{{end}}</span>
   {{else if .Unusable}}<span class="subbadge held-out" title="The warm probe of the reserve tier reached none of its destinations through this exit. It carries no traffic today, so this is not an outage — it means failing over to it would not restore anything.">
     <span class="led"></span>no usable path{{if .Probes}} · probes {{.Probes}}{{end}}</span>{{end}}
   <span class="xport {{transportSlug .Transport}}" title="Active master↔exit transport{{if .DualTransport}} (switchable on the node page){{end}}">{{transportLabel .Transport}}{{if .DualTransport}} ⇄{{end}}</span>

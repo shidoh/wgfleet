@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -183,7 +184,10 @@ func probeOne(ctx context.Context, controllerAddr, secret, name, target string) 
 	var body struct {
 		Delay int `json:"delay"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	// Read to the end, or the connection cannot be reused: every member is probed every
+	// pass, and each probe would leave a closed one behind.
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil || json.Unmarshal(raw, &body) != nil {
 		return false, nil
 	}
 	// mihomo reports delay 0 for a probe that did not complete.

@@ -734,6 +734,9 @@ func awgOption(p domain.AWGParams) map[string]any {
 // generous tolerance prevents flapping between two similar exits.
 const urlTestToleranceMS = 150
 
+// groupTestURL is what mihomo's own check of wg-best fetches.
+const groupTestURL = "http://cp.cloudflare.com/generate_204"
+
 // groupOpts are the exit-selection knobs shared by every rendered group.
 type groupOpts struct {
 	balance        string
@@ -748,7 +751,7 @@ func selectionGroup(name string, members []string, o groupOpts) map[string]any {
 	g := map[string]any{
 		"name":     name,
 		"proxies":  toAnySlice(members),
-		"url":      "http://cp.cloudflare.com/generate_204",
+		"url":      groupTestURL,
 		"interval": o.healthInterval,
 		"lazy":     false,
 	}
@@ -772,8 +775,11 @@ func selectionGroup(name string, members []string, o groupOpts) map[string]any {
 	return g
 }
 
-// wgBestGroups renders the master's exit selection as ONE flat group named
-// wg-best over the members of the currently active tier (ADR-0029, revised).
+// wgBestGroups renders the master's exit selection as ONE group named wg-best over
+// the members of the currently active tier (ADR-0029, revised). With two or more of
+// them each is behind a pair of slots (see SlotNames), so that the agent can take a
+// single exit out of rotation without a reload. A slot always points at one exit, so
+// checking a slot checks that exit, and none of what follows applies to it.
 //
 // It used to emit a `fallback` group over two nested `load-balance` tier groups.
 // That shape cannot make a TIER-level decision, verified against mihomo's source
@@ -803,8 +809,8 @@ func selectionGroup(name string, members []string, o groupOpts) map[string]any {
 // inherent to nesting a group inside a group. So tier SELECTION moves out of
 // mihomo and into the master agent (reserveActive), which can weigh evidence a
 // lightweight probe cannot see — throughput, multi-destination reachability — and
-// mihomo is left with the one job it does correctly: balancing across a flat set
-// of leaves whose liveness it checks individually.
+// mihomo is left with the one job it does correctly: balancing across a set of exits
+// whose liveness it checks individually.
 //
 // reserveActive picks which tier's members become wg-best's proxies. The inactive
 // tier's tunnels stay rendered as proxies (existing connections survive) but leave
@@ -812,10 +818,9 @@ func selectionGroup(name string, members []string, o groupOpts) map[string]any {
 // other one, since mihomo rejects an empty group; RenderConfig refuses the
 // both-empty case before this is reached (see the "all exits are drained" check).
 //
-// The group name is always wg-best, so routing rules never change and, with no
-// reserve tier configured, the output stays byte-identical to the pre-ADR-0029
-// config — load-bearing, because any drift rewrites config.yaml and forces a
-// reload the fleet does not need.
+// The group name is always wg-best, so routing rules never change. The output must
+// not depend on which exits are out of rotation: any drift rewrites config.yaml and
+// forces a reload the fleet does not need.
 func wgBestGroups(primary, reserve []string, o groupOpts, reserveActive bool) []any {
 	members := primary
 	if reserveActive && len(reserve) > 0 {
@@ -827,7 +832,11 @@ func wgBestGroups(primary, reserve []string, o groupOpts, reserveActive bool) []
 			members = reserve
 		}
 	}
-	return []any{selectionGroup("wg-best", members, o)}
+	if len(members) == 1 {
+		return []any{selectionGroup(BestGroup, members, o)}
+	}
+	slots, groups := slotGroups(members)
+	return append([]any{selectionGroup(BestGroup, slots, o)}, groups...)
 }
 
 func renderRules(spec domain.MasterSpec) []any {

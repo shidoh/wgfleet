@@ -1095,7 +1095,8 @@ type topoExit struct {
 	Carrying      bool   // currently carrying traffic (every live member of the active tier)
 	Latency       string // preformatted url-test delay ("107ms" / "1.088s"); "" if unknown
 	Slow          bool   // latency above the slow threshold → render amber
-	// HeldOut and the two strings under it are the master's own verdict, and the
+	// HeldOut and the two strings under it are the master's own verdict (new connections
+	// go to other exits, open ones stay), and the
 	// reason this panel can now answer "why is it not carrying". Without them a
 	// held-out exit, a reserve-tier exit and a drained one render identically, and
 	// the only place that knew the difference was the master's journal.
@@ -1108,6 +1109,9 @@ type topoExit struct {
 	// would not restore anything, which is worth knowing before the failover and
 	// not during it.
 	Unusable bool
+	// Failing is an exit the master's probe fails through while clients still use it:
+	// the verdict needs several passes, and an exit stays when no other one works.
+	Failing bool
 	// Stalled is a member of the carrying tier whose last url-test failed: it
 	// carries nothing until the next one passes, but it has not left the tier and
 	// no verdict of ours pulled it. It stays in the carrying group, without the
@@ -1669,6 +1673,7 @@ func partitionExits(exits []nodeRow, health []domain.ExitTunnelHealth) (carrying
 			Transport:     ex.Transport,
 			DualTransport: ex.DualTransport,
 		}
+		member := inRotation(health, ex.Name)
 		if d, isCarrying, ok := exitDelay(health, ex.Name); ok {
 			te.Carrying = isCarrying
 			te.Latency = formatDelay(d)
@@ -1686,9 +1691,10 @@ func partitionExits(exits []nodeRow, health []domain.ExitTunnelHealth) (carrying
 			// counts as usable (it holds minReachable), and a console that re-derived
 			// the rule would drift from it. Nothing at all came back is unambiguous
 			// under any threshold.
-			te.Unusable = !v.HeldOut && v.Probed > 0 && v.Reachable == 0
+			te.Unusable = !v.HeldOut && !member && v.Probed > 0 && v.Reachable == 0
+			te.Failing = !v.HeldOut && member && v.ProbeFailed
 		}
-		te.Stalled = !te.Carrying && !te.HeldOut && inRotation(health, ex.Name)
+		te.Stalled = !te.Carrying && !te.HeldOut && member
 		switch {
 		case te.Carrying:
 			carrying = append(carrying, te)
@@ -1762,8 +1768,7 @@ func exitDelay(health []domain.ExitTunnelHealth, exitName string) (d time.Durati
 // have two entries; only the one in the rotation is ever judged, and a held-out
 // verdict wins over a merely-sampled one.
 //
-// ok=false when nothing judged this exit — the idle reserve tier, an exit the scan
-// has not reached, or a master still on a build that does not report the verdict.
+// ok=false when nothing judged this exit — it has no recent probe result, or a master still on a build that does not report the verdict.
 // The caller must render that as "no verdict", never as a clean bill of health.
 func exitVerdict(health []domain.ExitTunnelHealth, exitName string) (domain.ExitTunnelHealth, bool) {
 	var best domain.ExitTunnelHealth

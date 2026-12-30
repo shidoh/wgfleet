@@ -79,11 +79,37 @@ proxy-groups:
     lazy: false
     name: wg-best
     proxies:
-      - exit-a
-      - exit-b
+      - wg-slot:exit-a:1
+      - wg-slot:exit-b:1
+      - wg-slot:exit-a:2
+      - wg-slot:exit-b:2
     strategy: consistent-hashing
     type: load-balance
     url: http://cp.cloudflare.com/generate_204
+  - hidden: true
+    name: wg-slot:exit-a:1
+    proxies:
+      - exit-a
+      - exit-b
+    type: select
+  - hidden: true
+    name: wg-slot:exit-b:1
+    proxies:
+      - exit-b
+      - exit-a
+    type: select
+  - hidden: true
+    name: wg-slot:exit-a:2
+    proxies:
+      - exit-a
+      - exit-b
+    type: select
+  - hidden: true
+    name: wg-slot:exit-b:2
+    proxies:
+      - exit-b
+      - exit-a
+    type: select
 redir-port: 7895
 rule-providers:
   direct-networks:

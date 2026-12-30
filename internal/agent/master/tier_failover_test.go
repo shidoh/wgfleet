@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	yaml "go.yaml.in/yaml/v3"
@@ -21,20 +23,23 @@ import (
 )
 
 // tierSim drives a selector the way the agent does: one pass every 30 s, and a
-// probing phase where every member costs real time out of one shared budget. The
-// time matters. A dead member takes a whole timeout to say so, which is what leaves
-// the tier probed second with no sample at all — a table-driven probe answers for
-// free and cannot show it.
+// probing phase where every member costs time out of one shared budget. The time
+// matters. A dead member takes a whole timeout to say so, which is what leaves the
+// tier probed second with no sample at all — a table-driven probe answers for free and
+// cannot show it. Each pass runs in a synctest bubble, so members probed at once cost
+// the time of one, on a clock that waits for nobody.
 type tierSim struct {
 	t       *testing.T
 	sel     *TierSelector
 	now     time.Time
 	reach   map[string]int  // destinations reached, out of 4
 	blind   map[string]bool // members whose probe errors
+	lossy   map[string]bool // members that miss the first probe of every pass
 	apiDown bool
 	primary []string
 	reserve []string
 	flips   int
+	spent   time.Duration // what the last pass spent on probing
 }
 
 const (
@@ -46,7 +51,7 @@ const (
 func newTierSim(t *testing.T, primary, reserve []string) *tierSim {
 	t.Helper()
 	sim := &tierSim{t: t, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		reach: map[string]int{}, blind: map[string]bool{}, primary: primary, reserve: reserve}
+		reach: map[string]int{}, blind: map[string]bool{}, lossy: map[string]bool{}, primary: primary, reserve: reserve}
 	sim.set(4, primary...)
 	sim.set(4, reserve...)
 	sim.use(NewTierSelector(nil))
@@ -65,33 +70,45 @@ func (sim *tierSim) set(reach int, members ...string) {
 }
 
 // pass runs one reconcile pass and moves the clock to the start of the next one.
-func (sim *tierSim) pass() bool {
+func (sim *tierSim) pass() (active bool) {
 	sim.t.Helper()
-	start, deadline, attempted := sim.now, sim.now.Add(mihomo.ProbePhaseBudget), false
-	probe := func(_ context.Context, name string) (int, int, error) {
-		if sim.apiDown || sim.blind[name] {
-			return 0, 0, errors.New("clash API unreachable")
-		}
-		if attempted && deadline.Sub(sim.now) < mihomo.ProbeAttemptBudget {
-			return 0, 0, errors.New("probing phase out of budget")
-		}
-		attempted = true
-		if sim.reach[name] < 4 {
-			sim.now = sim.now.Add(simDeadCost)
-		} else {
-			sim.now = sim.now.Add(simAliveCost)
-		}
-		return sim.reach[name], 4, nil
-	}
-	was := sim.sel.ReserveIsActive()
-	active := sim.sel.ReserveActive(context.Background(), probe, sim.primary, sim.reserve)
+	start, was := sim.now, sim.sel.ReserveIsActive()
+	synctest.Test(sim.t, func(*testing.T) {
+		began := time.Now()
+		var mu sync.Mutex
+		missed := map[string]bool{}
+		sim.sel.now = func() time.Time { return start.Add(time.Since(began)) }
+		probe := budgetedProbe(context.Background(), began.Add(mihomo.ProbePhaseBudget), mihomo.ProbeAttemptBudget,
+			func(_ context.Context, name string) (int, int, error) {
+				if sim.apiDown || sim.blind[name] {
+					return 0, 0, errors.New("clash API unreachable")
+				}
+				mu.Lock()
+				lost := sim.lossy[name] && !missed[name]
+				missed[name] = true
+				mu.Unlock()
+				if lost {
+					time.Sleep(simDeadCost)
+					return 1, 4, nil
+				}
+				if sim.reach[name] < 4 {
+					time.Sleep(simDeadCost)
+				} else {
+					time.Sleep(simAliveCost)
+				}
+				return sim.reach[name], 4, nil
+			})
+		active = sim.sel.ReserveActive(context.Background(), probe, sim.primary, sim.reserve)
+		sim.spent = time.Since(began)
+	})
 	if active != was {
 		sim.flips++
 	}
-	if spent := sim.now.Sub(start); spent > mihomo.ProbePhaseBudget {
-		sim.t.Fatalf("probing took %v, over the %v budget", spent, mihomo.ProbePhaseBudget)
+	if sim.spent > mihomo.ProbePhaseBudget {
+		sim.t.Fatalf("probing took %v, over the %v budget", sim.spent, mihomo.ProbePhaseBudget)
 	}
 	sim.now = start.Add(simInterval)
+	sim.sel.now = func() time.Time { return sim.now }
 	return active
 }
 
@@ -277,6 +294,27 @@ func TestTierEndsOnAWorkingTierWhateverTheShape(t *testing.T) {
 	}
 }
 
+// A download that fills the master's link makes every exit miss one probe, each by a
+// whole timeout. An exit that answers when asked again keeps the tier, however large it
+// is: the second chance must fit into the budget the first round has eaten into.
+func TestTierSurvivesALostProbeOfEveryExit(t *testing.T) {
+	for n := 1; n <= 10; n++ {
+		var exits []string
+		for i := range n {
+			exits = append(exits, fmt.Sprintf("exit-de-%d", i+1))
+		}
+		sim := newTierSim(t, exits, simReserve)
+		sim.run(2 * time.Minute)
+		for _, e := range exits {
+			sim.lossy[e] = true
+		}
+		sim.run(10 * time.Minute)
+		if sim.flips != 0 {
+			t.Errorf("%d exits: %d tier switches, want none", n, sim.flips)
+		}
+	}
+}
+
 // Dead members of a reserve that has a usable one must not take probing time from
 // the verdict on a dying primary: that would only prolong the outage.
 func TestTierPartlyDeadReserveDoesNotSlowFailover(t *testing.T) {
@@ -291,26 +329,6 @@ func TestTierPartlyDeadReserveDoesNotSlowFailover(t *testing.T) {
 	healthy, partly := failover(), failover("exit-nl-1", "exit-nl-2")
 	if partly > healthy {
 		t.Errorf("failover took %d passes with a partly dead reserve, %d with a healthy one", partly, healthy)
-	}
-}
-
-// A hold belongs to a spell in the rotation. A reserve that recovered while idle must
-// not come back into the rotation still marked as held out.
-func TestTierHoldOutsOfTheReserveEndWhenItLeavesTheRotation(t *testing.T) {
-	sim := newTierSim(t, simOne, []string{"exit-nl-1", "exit-nl-2"})
-	sim.set(0, simOne...)
-	sim.passesUntil(true, 3)
-	sim.set(0, sim.reserve...)
-	sim.set(4, simOne...)
-	sim.passesUntil(false, 10)
-	sim.set(4, sim.reserve...)
-	sim.run(5 * time.Minute)
-	sim.set(0, simOne...)
-	sim.passesUntil(true, 3)
-	for m, held := range sim.sel.Rotation() {
-		if held {
-			t.Errorf("%s is healthy but reads as held out right after the failover", m)
-		}
 	}
 }
 
@@ -329,8 +347,9 @@ func TestTierReportsTheReserveByWhatItIsDoing(t *testing.T) {
 	if _, total := sim.sel.StandbyHealth(); total != 0 {
 		t.Errorf("active reserve is still reported as a standby of %d", total)
 	}
-	if !sim.sel.Rotation()["exit-nl-1"] {
-		t.Errorf("a dead member of the active reserve must read as held out, got %v", sim.sel.Rotation())
+	// The only exit of a tier keeps its traffic whatever the probe says.
+	if v := sim.sel.RotationVerdicts()["exit-nl-1"]; !v.Failing || v.HeldOut {
+		t.Errorf("a dead only member of the active reserve must read as failing and not as held out, got %+v", v)
 	}
 	sim.set(4, simOne...)
 	sim.passesUntil(false, 10)

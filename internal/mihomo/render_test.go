@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -587,14 +589,8 @@ func TestRenderRealityProxy(t *testing.T) {
 	var c map[string]any
 	_ = yaml.Unmarshal([]byte(out), &c)
 	g := c["proxy-groups"].([]any)[0].(map[string]any)
-	members := g["proxies"].([]any)
-	for _, m := range members {
-		if m == "exit-a-reality" {
-			t.Error("drained reality proxy must not be in wg-best")
-		}
-	}
-	if len(members) != 2 {
-		t.Errorf("wg-best members = %d, want 2 (the AWG exits)", len(members))
+	if got, want := toStrings(g["proxies"].([]any)), slotsOf("exit-a", "exit-b"); !slices.Equal(got, want) {
+		t.Errorf("wg-best members = %v, want the slots of the AWG exits: %v", got, want)
 	}
 }
 
@@ -610,6 +606,19 @@ func groupsByName(t *testing.T, cfg string) map[string]map[string]any {
 		m, _ := g.(map[string]any)
 		name, _ := m["name"].(string)
 		out[name] = m
+	}
+	return out
+}
+
+// slotsOf is the member list wg-best has over these exits: every exit's first slot, then
+// every exit's second. Spelled out, not taken from SlotNames: mihomo remembers a
+// selection by the slot's name, so a new spelling would drop the exclusions in effect.
+func slotsOf(exits ...string) []string {
+	var out []string
+	for _, n := range []string{"1", "2"} {
+		for _, exit := range exits {
+			out = append(out, "wg-slot:"+exit+":"+n)
+		}
 	}
 	return out
 }
@@ -690,21 +699,48 @@ func balanceTestName(balance string) string {
 
 // The no-reserve shape must not drift: any diff rewrites config.yaml on every
 // fleet, forcing a mihomo hot reload — the exact event ADR-0029 removes.
-func TestRenderWithoutReserveKeepsSingleFlatGroup(t *testing.T) {
+func TestRenderWithoutReserveBalancesOverSlots(t *testing.T) {
 	in := sampleInput()
 	out, err := RenderConfig(in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	groups := groupsByName(t, out)
-	if len(groups) != 1 {
-		t.Fatalf("got %d groups, want exactly 1 (wg-best)", len(groups))
+	want := slotsOf("exit-a", "exit-b")
+	if got := toStrings(groups["wg-best"]["proxies"].([]any)); !slices.Equal(got, want) {
+		t.Errorf("wg-best members = %v, want %v", got, want)
 	}
-	if _, ok := groups["wg-best"]; !ok {
-		t.Error("the single group must still be named wg-best")
+	if len(groups) != 1+len(want) {
+		t.Errorf("got %d groups, want wg-best and its %d slots", len(groups), len(want))
 	}
-	if _, ok := groups["wg-primary"]; ok {
-		t.Error("no tier groups may appear without reserve exits")
+}
+
+// A slot starts on its own exit (mihomo takes the first member of a selector nobody has
+// set) and can be pointed at every other exit of the tier. No URL and no interval: only
+// wg-best checks health, and a check of a slot is a check of the exit it points at.
+func TestRenderSlotStartsOnItsOwnExit(t *testing.T) {
+	groups := groupsByName(t, mustRender(t, sampleInput()))
+	for exit, want := range map[string][]any{"exit-a": {"exit-a", "exit-b"}, "exit-b": {"exit-b", "exit-a"}} {
+		for _, name := range slotsOf(exit) {
+			if got := groups[name]; !reflect.DeepEqual(got, map[string]any{
+				"name": name, "type": "select", "hidden": true, "proxies": want}) {
+				t.Errorf("%s = %v, want a hidden selector over %v", name, got, want)
+			}
+		}
+	}
+}
+
+// One exit has nothing to be exchanged for. Its config is what it was before slots, to
+// the byte, so that a master with one exit does not reload on the upgrade.
+func TestRenderSingleExitMatchesGolden(t *testing.T) {
+	in := sampleInput()
+	in.Spec.ExitTunnels = in.Spec.ExitTunnels[:1]
+	golden, err := os.ReadFile("testdata/one-exit-config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := mustRender(t, in); out != string(golden) {
+		t.Errorf("the config of a master with one exit has changed\n--- golden ---\n%s\n--- got ---\n%s", golden, out)
 	}
 }
 
@@ -800,8 +836,7 @@ func TestRenderReserveActiveWithoutReserveKeepsPrimary(t *testing.T) {
 	in.ReserveActive = true // no tunnel is marked Reserve
 
 	groups := groupsByName(t, mustRender(t, in))
-	got := toStrings(groups["wg-best"]["proxies"].([]any))
-	if len(got) != 2 || got[0] != "exit-a" || got[1] != "exit-b" {
+	if got := toStrings(groups["wg-best"]["proxies"].([]any)); !slices.Equal(got, slotsOf("exit-a", "exit-b")) {
 		t.Errorf("wg-best members = %v, want both exits (no reserve tier to switch to)", got)
 	}
 }
@@ -818,12 +853,13 @@ func TestRenderReserveOnlyCollapsesToFlatGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	groups := groupsByName(t, out)
-	if len(groups) != 1 {
-		t.Fatalf("got %d groups, want 1 — an empty tier must never be emitted", len(groups))
+	for name, g := range groups {
+		if len(g["proxies"].([]any)) == 0 {
+			t.Errorf("%s is empty — an empty tier must never be emitted", name)
+		}
 	}
-	if got := toStrings(groups["wg-best"]["proxies"].([]any)); len(got) != 2 ||
-		got[0] != "exit-a" || got[1] != "exit-b" {
-		t.Errorf("wg-best members = %v, want [exit-a exit-b] (both exits)", got)
+	if got := toStrings(groups["wg-best"]["proxies"].([]any)); !slices.Equal(got, slotsOf("exit-a", "exit-b")) {
+		t.Errorf("wg-best members = %v, want both exits", got)
 	}
 }
 

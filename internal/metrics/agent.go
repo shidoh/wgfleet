@@ -28,7 +28,10 @@ type AgentMetrics struct {
 	// multi-destination verdict lives in the agent's memory, and mihomo's own view
 	// (exported by the controller as wgfleet_exit_tunnel_*) shows the effect
 	// without the cause.
-	exitHeldOut      *prometheus.GaugeVec   // per exit: 1 while our verdict holds it out of wg-best
+	exitHeldOut      *prometheus.GaugeVec   // per exit: 1 while its new connections go to other exits
+	exitProbeUsable  *prometheus.GaugeVec   // per exit of the active tier: the last probe result
+	selectionFailed  prometheus.Gauge       // mihomo does not route the way the exit gate wants
+	noWitness        prometheus.Gauge       // exits failed and none was judged
 	exitHoldouts     *prometheus.CounterVec // per exit: hold-outs begun since start
 	heldMu           sync.Mutex
 	wasHeld          map[string]bool        // last pass's hold-outs, to count each one as it begins
@@ -172,13 +175,25 @@ func NewAgentMetrics(reg *prometheus.Registry, node string, role domain.Role, no
 	if role == domain.RoleMaster {
 		m.exitHeldOut = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "agent", Name: "exit_held_out",
-			Help: "1 while the master's multi-destination probe is holding this exit out of the wg-best rotation, else 0. Master nodes only.", ConstLabels: cl,
+			Help: "1 while the master sends new connections of this exit to other exits because its multi-destination probe kept failing, as mihomo itself reports it; else 0. Exits of the active tier only. Connections that were already open stay on the exit. Master nodes only.", ConstLabels: cl,
 		}, []string{"exit"})
 		m.exitHoldouts = prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "agent", Name: "exit_holdouts_total",
-			Help: "Times the master's multi-destination probe took this exit out of the wg-best rotation. Counts hold-outs too short for a scrape of exit_held_out to see. Master nodes only.", ConstLabels: cl,
+			Help: "Times the master took this exit out of rotation (see exit_held_out). An exit that was out when the agent started counts once more. Master nodes only.", ConstLabels: cl,
 		}, []string{"exit"})
 		m.wasHeld = map[string]bool{}
+		m.exitProbeUsable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "agent", Name: "exit_probe_usable",
+			Help: "1 when the last multi-destination probe through this exit of the active tier reached enough destinations, 0 when it did not. Not a statement about traffic: 0 with exit_held_out 0 means clients are still sent through it. Absent means no recent result. Master nodes only.", ConstLabels: cl,
+		}, []string{"exit"})
+		m.selectionFailed = prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "agent", Name: "exit_selection_failed",
+			Help: "1 while mihomo does not route the way the master wants: its API did not accept a change of exits in rotation, or an override replaced proxy-groups. Master nodes only.", ConstLabels: cl,
+		})
+		m.noWitness = prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "agent", Name: "exit_probe_no_witness",
+			Help: "1 when exits of the active tier failed the last probe and no exit did well enough to rule out the master's uplink or the probe destinations, so the pass counted against none of them. Master nodes only.", ConstLabels: cl,
+		})
 		m.reserveTier = prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "agent", Name: "reserve_tier_active",
 			Help: "1 when wg-best routes to the reserve exit tier (ADR-0029), else 0. Master nodes only.", ConstLabels: cl,
@@ -238,7 +253,7 @@ func NewAgentMetrics(reg *prometheus.Registry, node string, role domain.Role, no
 		reg.MustRegister(m.transportActive)
 	}
 	if m.exitHeldOut != nil {
-		reg.MustRegister(m.exitHeldOut, m.exitHoldouts, m.reserveTier, m.standbyUsable, m.standbyTotal, m.standbyMember, m.standbyTransport,
+		reg.MustRegister(m.exitHeldOut, m.exitHoldouts, m.exitProbeUsable, m.selectionFailed, m.noWitness, m.reserveTier, m.standbyUsable, m.standbyTotal, m.standbyMember, m.standbyTransport,
 			m.mihomoStart, m.selfHealRestarts, m.selfHealThrottle)
 	}
 	return m
@@ -301,8 +316,8 @@ func (m *AgentMetrics) ObserveTransport(t domain.MasterTransport) {
 }
 
 // ObserveTier records the master's exit-tier state for this pass: which tier
-// carries traffic, which of its exits our multi-destination verdict is holding
-// out of the load balancer, and how the inactive tier looked to the last warm
+// carries traffic, which of its exits get no new connections because our
+// multi-destination probe kept failing through them, and how the inactive tier looked to the last warm
 // probe. A no-op on a non-master (the series are never registered there).
 //
 // rotation is REPLACED, not merged: an exit that left the active tier — drained,
@@ -320,6 +335,21 @@ func (m *AgentMetrics) ObserveTier(reserveActive bool, rotation map[string]bool,
 	m.reserveTier.Set(boolToFloat(reserveActive))
 	m.standbyUsable.Set(float64(standbyUsable))
 	m.standbyTotal.Set(float64(standbyTotal))
+}
+
+// ObserveExitGate records what is behind exit_held_out: the last probe result of every
+// exit of the active tier that has a recent one (replaced, not merged, like the rest),
+// and the two states in which a failing exit is not taken out. A no-op on a non-master.
+func (m *AgentMetrics) ObserveExitGate(usable map[string]bool, selectionFailed, noWitness bool) {
+	if m.exitProbeUsable == nil {
+		return
+	}
+	m.exitProbeUsable.Reset()
+	for exit, ok := range usable {
+		m.exitProbeUsable.WithLabelValues(exit).Set(boolToFloat(ok))
+	}
+	m.selectionFailed.Set(boolToFloat(selectionFailed))
+	m.noWitness.Set(boolToFloat(noWitness))
 }
 
 // countHoldouts adds one per exit that is held out now and was not when last

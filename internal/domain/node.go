@@ -219,19 +219,22 @@ type ExitTunnelHealth struct {
 	// it has not left the tier — the console keeps it in place and calls it stalled
 	// instead of filing it with the idle reserve.
 	InRotation bool
-	// HeldOut is the MASTER'S OWN verdict: its multi-destination probe judged this
-	// tunnel unusable and pulled it out of the load balancer. Distinct from Alive
-	// above, which is mihomo's single-URL check — the two write the same flag under
-	// different criteria, and only this one knows WHY an exit left the rotation.
+	// HeldOut is the MASTER'S OWN verdict, in effect: its multi-destination probe
+	// failed several times in a row, and new connections go to other exits instead.
+	// Connections that were open stay. Distinct from Alive above, which is mihomo's
+	// single-URL check and can well be true at the same time.
 	//
 	// It is reported only for the tier that carries traffic. An idle reserve member
 	// is in no group, so "held out" would be a claim about a rotation it is not in.
 	HeldOut bool
-	// Reachable/Probed are the probe result behind the verdict. Probed == 0 means
-	// this exit was not sampled on the last pass (the scan stops at the first usable
-	// member), which is absent evidence rather than evidence of health.
+	// Reachable/Probed are the last probe result. Probed == 0 means there is no recent
+	// one, which is absent evidence rather than evidence of health.
 	Reachable int
 	Probed    int
+	// ProbeFailed is the agent's judgement of that result: too few destinations. An exit
+	// can fail and not be held out — for the first passes, or when no other one works —
+	// and then clients are still sent through it.
+	ProbeFailed bool
 	// HeldSince is when the current hold began — not when it was last re-confirmed,
 	// so "held out 12 minutes" stays true as the spell runs. Zero when not held.
 	HeldSince time.Time
