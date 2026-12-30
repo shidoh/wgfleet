@@ -139,6 +139,8 @@ func applyFilesForTest(t *testing.T, p reconcile.Planner, spec domain.NodeSpec) 
 			if b, rerr := os.ReadFile(a.Target); rerr == nil {
 				reconcile.MarkComposeAppliedForTest(a.Target, b)
 			}
+		} else if a.Kind != reconcile.ActionExec {
+			_ = os.Remove(a.Target + ".applied") // nor is a config left waiting for its restart
 		}
 	}
 }

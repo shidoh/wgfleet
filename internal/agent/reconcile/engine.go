@@ -107,11 +107,18 @@ func NewEngine(log *slog.Logger, planners ...Planner) *Engine {
 // other. The pass still ends in an error, so the node reports Degraded and the
 // operator sees it; it simply converges everything it can first. Actions already
 // applied are not rolled back (reconcile is idempotent, so a re-run converges).
+//
+// A context that is done DOES stop the pass. Every command would fail from there
+// on, while file writes, which take no context, would go through: each remaining
+// component would be left with a new config its service never loaded.
 func (e *Engine) Reconcile(ctx context.Context, spec domain.NodeSpec, mode Mode) (Report, error) {
 	report := Report{Mode: mode}
 	var failed []error
 	broken := map[string]bool{}
 	for _, p := range e.planners {
+		if ctx.Err() != nil {
+			break
+		}
 		if dep, ok := p.(DependentPlanner); ok {
 			if on := dep.DependsOn(); on != "" && broken[on] {
 				// Not an error of its own, and not a silent skip either: the plan says
@@ -159,6 +166,13 @@ func (e *Engine) Reconcile(ctx context.Context, spec domain.NodeSpec, mode Mode)
 				if !a.Changes() {
 					continue
 				}
+				if err := ctx.Err(); err != nil {
+					// Not left to the action: a best-effort one swallows it.
+					err = fmt.Errorf("apply %s/%s (%s): not run: %w", p.Component(), a.Target, a.Kind, err)
+					plan.Err = err
+					failed = append(failed, err)
+					break
+				}
 				// The summary rides along: it is the only place an action says WHY. A
 				// journal that read "update /etc/mihomo/config.yaml" four times in seven
 				// minutes could not say what had changed, and the bytes were gone.
@@ -177,6 +191,12 @@ func (e *Engine) Reconcile(ctx context.Context, spec domain.NodeSpec, mode Mode)
 			}
 		}
 		report.Plans = append(report.Plans, plan)
+	}
+	if err := ctx.Err(); err != nil {
+		e.log.Warn("pass stopped before every component converged", "planned", len(report.Plans),
+			"components", len(e.planners), "err", err)
+		failed = append(failed, fmt.Errorf("pass stopped after %d of %d components: %w",
+			len(report.Plans), len(e.planners), err))
 	}
 	if len(failed) > 0 {
 		return report, errors.Join(failed...)

@@ -859,11 +859,16 @@ prepare-node.sh --upgrade-awg
 
 That installs `amneziawg-dkms` and `amneziawg-tools` together, then reloads the
 module, which deletes every AmneziaWG interface on the node. The agent rebuilds
-them on its next pass, a few seconds of loss. By hand:
+them on its next pass, a few seconds of loss. The loaded module is removed only
+when a module for the running kernel is on disk. If the build fails, the command
+stops with the old module still loaded and the tunnels up; fix the cause and run
+it again, and it retries the build. If the new module is built but does not load,
+the tunnels are down and the error lists the commands to run. By hand:
 
 ```bash
 apt-get update
 apt-get install -y --allow-change-held-packages amneziawg-dkms amneziawg-tools
+modinfo -F srcversion amneziawg               # prints nothing or fails: stop, there is no module to load
 modprobe -r amneziawg && modprobe amneziawg   # or reboot
 modinfo -F version amneziawg                  # 3.1.… for the current line
 ```
