@@ -64,15 +64,49 @@ const MaxDirectCIDRs = prefFwmark - prefDirect0 - 10 // 80
 // Step is one idempotent routing command. BestEffort marks a step whose failure
 // must be tolerated (e.g. `ip rule del` of a rule that does not exist yet): the
 // reconcile layer wraps it so it never aborts the pass.
+//
+// EgressRoute marks the steps that make the egress interface carry traffic. They
+// need that interface, so they fail while it is missing; everything else does not.
 type Step struct {
-	Summary    string
-	Argv       []string
-	BestEffort bool
+	Summary     string
+	Argv        []string
+	BestEffort  bool
+	EgressRoute bool
+}
+
+// floorMetric is the metric of the blackhole default in the egress table: worse than
+// the route through the egress interface, which has none.
+const floorMetric = "1000"
+
+// usesEgressTable reports whether spec sends any traffic to the egress table.
+func usesEgressTable(spec domain.RoutingSpec) bool {
+	return spec.EgressInterface != "" &&
+		(spec.ClientCIDR != "" || spec.LifelineCIDR != "" || spec.RealityEgressMark > 0)
+}
+
+// PolicySteps is the part of a rendered intent that needs no egress interface: the
+// floor and the rules.
+func PolicySteps(steps []Step) []Step { return selectSteps(steps, false) }
+
+// EgressRouteSteps is the part of a rendered intent that needs the egress interface.
+func EgressRouteSteps(steps []Step) []Step { return selectSteps(steps, true) }
+
+func selectSteps(steps []Step, egressRoute bool) []Step {
+	var out []Step
+	for _, s := range steps {
+		if s.EgressRoute == egressRoute {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Render produces the ordered routing steps for spec on an exit node. The order
-// matters: relax rp_filter and flush conntrack first, then install rules, then
-// the egress default route last.
+// matters: the floor, then the rules, then everything that needs the egress
+// interface. A lookup in an empty table goes on to the main one, so without the floor
+// an egress interface that is missing, bounced or not up yet sends client traffic out
+// of the uplink under the node's own address. Exposing that address is the operator's
+// choice (`direct` in the egress chain), never a side effect of WARP being down.
 func Render(spec domain.RoutingSpec) ([]Step, error) {
 	if spec.EgressInterface == "" {
 		// No egress interface ⇒ direct egress; nothing to policy-route.
@@ -87,26 +121,12 @@ func Render(spec domain.RoutingSpec) ([]Step, error) {
 
 	var steps []Step
 
-	// Packets arrive on one interface and leave via another (wgcf);
-	// strict reverse-path filtering would drop them. The kernel uses
-	// max(conf.all.rp_filter, conf.<iface>.rp_filter) per ingress, so all=0 alone is
-	// NOT enough when a host hardening drop-in pins default.rp_filter=2 — the egress
-	// interface inherits 2 at creation and wins over all=0. Pin the egress iface to 0.
-	steps = append(steps,
-		sysctl("net.ipv4.conf.all.rp_filter", "0"),
-		sysctl("net.ipv4.conf.default.rp_filter", "0"),
-		sysctl("net.ipv4.conf."+spec.EgressInterface+".rp_filter", "0"),
-	)
-
-	// Stale conntrack entries remember the old path; flush so the new
-	// egress takes effect immediately instead of after a timeout. BestEffort:
-	// `conntrack -D` exits non-zero ("0 flow entries have been deleted") on a fresh
-	// node with an empty table, which must NOT abort the first routing reconcile.
-	steps = append(steps, Step{
-		Summary:    "flush conntrack so routing changes take effect now",
-		Argv:       []string{"conntrack", "-D"},
-		BestEffort: true,
-	})
+	if usesEgressTable(spec) {
+		steps = append(steps, Step{
+			Summary: fmt.Sprintf("floor table %d: what the egress interface does not carry is dropped, not sent direct", EgressTable),
+			Argv:    []string{"ip", "route", "replace", "blackhole", "default", "metric", floorMetric, "table", strconv.Itoa(EgressTable)},
+		})
+	}
 
 	// Traffic back to the master must stay direct, else the master
 	// sees a Cloudflare source and drops the peer.
@@ -169,17 +189,46 @@ func Render(spec domain.RoutingSpec) ([]Step, error) {
 		)...)
 	}
 
-	// The egress table needs its default route whenever anything is routed into it:
-	// client traffic (ClientCIDR), lifeline traffic (LifelineCIDR), and/or the
-	// reality-marked host traffic.
-	if spec.ClientCIDR != "" || spec.LifelineCIDR != "" || spec.RealityEgressMark > 0 {
-		steps = append(steps, Step{
-			Summary: fmt.Sprintf("default route via %s in table %d", spec.EgressInterface, EgressTable),
-			Argv:    []string{"ip", "route", "replace", "default", "dev", spec.EgressInterface, "table", fmt.Sprintf("%d", EgressTable)},
-		})
-	}
+	// Stale conntrack entries remember the old path; flush so the new
+	// egress takes effect immediately instead of after a timeout. BestEffort:
+	// `conntrack -D` exits non-zero ("0 flow entries have been deleted") on a fresh
+	// node with an empty table, which must NOT abort the first routing reconcile.
+	steps = append(steps, Step{
+		Summary:    "flush conntrack so routing changes take effect now",
+		Argv:       []string{"conntrack", "-D"},
+		BestEffort: true,
+	})
 
+	if usesEgressTable(spec) {
+		steps = append(steps, egressRouteSteps(spec.EgressInterface)...)
+	}
 	return steps, nil
+}
+
+// egressRouteSteps makes iface carry what the rules send to the egress table.
+//
+// Packets arrive on one interface and leave via another (wgcf);
+// strict reverse-path filtering would drop them. The kernel uses
+// max(conf.all.rp_filter, conf.<iface>.rp_filter) per ingress, so all=0 alone is
+// NOT enough when a host hardening drop-in pins default.rp_filter=2 — the egress
+// interface inherits 2 at creation and wins over all=0. Pin the egress iface to 0.
+//
+// The route comes last: it stands for the whole group. Both it and the per-interface
+// setting go with the interface, so a missing route means all of it has to be done.
+func egressRouteSteps(iface string) []Step {
+	steps := []Step{
+		sysctl("net.ipv4.conf.all.rp_filter", "0"),
+		sysctl("net.ipv4.conf.default.rp_filter", "0"),
+		sysctl("net.ipv4.conf."+iface+".rp_filter", "0"),
+		{
+			Summary: fmt.Sprintf("default route via %s in table %d", iface, EgressTable),
+			Argv:    []string{"ip", "route", "replace", "default", "dev", iface, "table", strconv.Itoa(EgressTable)},
+		},
+	}
+	for i := range steps {
+		steps[i].EgressRoute = true
+	}
+	return steps
 }
 
 // Script serializes steps into a deterministic, one-command-per-line blob. It is
@@ -345,14 +394,14 @@ func WithoutConntrackFlush(steps []Step) []Step {
 // deletes the ip rules pointing at it, plus flushes conntrack so the old WARP
 // path is forgotten immediately (in reverse).
 //
-// Two callers: decommissioning an exit, and the WARP→direct failover (ADR-0017),
-// where "render nothing" had been mistaken for "undo the previous something" and
-// the WARP rules survived a failover that was supposed to abandon them.
+// Two callers: decommissioning an exit, and an exit on direct egress whose kernel
+// still holds something of WARP's (EgressLeftovers) — on the pass that fails over
+// (ADR-0017), and on any later one if that pass did not finish.
 //
-// Every step is BestEffort, and that is load-bearing rather than tidy. On the
-// failover path this runs on a node that may never have had WARP rules at all, and
-// `ip rule del` answers non-zero when the rule is not there — an intolerant step
-// would fail the reconcile pass of every direct-egress exit on its first pass.
+// Every step is BestEffort, and that is load-bearing rather than tidy. The first pass
+// of a direct-egress exit runs this on a node that may never have had WARP rules at
+// all, and `ip rule del` answers non-zero when the rule is not there — an intolerant
+// step would fail that pass.
 // The comment claimed the deletes tolerated that long before the flag did.
 func TeardownActions() []Step {
 	return []Step{
@@ -386,8 +435,8 @@ func TeardownActions() []Step {
 }
 
 // ManagedPrefs returns the ip-rule priorities Render installs for spec, in the
-// same order. Exported so the live-kernel drift probe can verify every one is
-// still present in the kernel; a direct-egress spec installs none.
+// same order; a direct-egress spec installs none. StrayRules measures the kernel
+// against it.
 func ManagedPrefs(spec domain.RoutingSpec) []int {
 	if spec.EgressInterface == "" {
 		return nil
@@ -414,36 +463,6 @@ func ManagedPrefs(spec domain.RoutingSpec) []int {
 		prefs = append(prefs, prefRealityEgress)
 	}
 	return prefs
-}
-
-// KernelReflects reports whether the live kernel still satisfies the routing
-// intent, given the raw output of `ip rule list` and `ip route show table
-// <EgressTable>`. It is the read-only counterpart to Render: every managed
-// ip-rule priority must be present and the egress table must hold a default
-// route via the egress interface. When it returns false the planner re-applies
-// the full idempotent set — this catches drift the state-file gate cannot (the
-// file still matches the intent while someone flushed or edited the kernel
-// rules by hand). Pure (no exec) so it is fully testable; the exec that captures
-// the two outputs lives in the agent. A direct-egress spec is trivially
-// reflected (nothing to route).
-func KernelReflects(spec domain.RoutingSpec, ruleList, egressRoutes string) bool {
-	if spec.EgressInterface == "" {
-		return true
-	}
-	present := parseRulePrefs(ruleList)
-	for _, p := range ManagedPrefs(spec) {
-		if !present[p] {
-			return false
-		}
-	}
-	// The egress default route only exists when client or lifeline traffic is
-	// actually routed (ClientCIDR and/or LifelineCIDR set); without either there
-	// is nothing to verify in the egress table.
-	if spec.ClientCIDR == "" && spec.LifelineCIDR == "" {
-		return true
-	}
-	return strings.Contains(egressRoutes, "default") &&
-		strings.Contains(egressRoutes, spec.EgressInterface)
 }
 
 // StrayRule is an ip rule of ours that the routing intent no longer asks for.
@@ -490,24 +509,6 @@ func StrayRules(spec domain.RoutingSpec, ruleList string) []StrayRule {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Pref < out[j].Pref })
 	return out
-}
-
-// parseRulePrefs extracts the set of rule priorities present in `ip rule list`
-// output. Each line begins with the priority followed by a colon, e.g.
-// "300:\tfrom all lookup 51820"; lines without a leading numeric pref are
-// skipped.
-func parseRulePrefs(ruleList string) map[int]bool {
-	prefs := make(map[int]bool)
-	for _, line := range strings.Split(ruleList, "\n") {
-		field, _, found := strings.Cut(strings.TrimSpace(line), ":")
-		if !found {
-			continue
-		}
-		if p, err := strconv.Atoi(field); err == nil {
-			prefs[p] = true
-		}
-	}
-	return prefs
 }
 
 func sysctl(key, val string) Step {

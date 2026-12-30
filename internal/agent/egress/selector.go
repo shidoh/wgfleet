@@ -23,10 +23,9 @@ const DefaultRecoverPasses = 2
 // WARP planner brings up (derived from the wgcf.conf basename).
 const WARPInterface = "wgcf"
 
-// RecoverProbe reports whether the preferred egress is reachable again. It is
-// called only while the node is on a fallback, and (per ADR-0017) probes the
-// still-up wgcf interface so recovery is detected without disrupting client
-// traffic.
+// RecoverProbe reports whether WARP works. It is called only while the node is on
+// another egress, and (per ADR-0017) probes the still-up wgcf interface so recovery is
+// detected without disrupting client traffic.
 type RecoverProbe func(ctx context.Context) bool
 
 // Selector tracks the active egress across reconcile passes. Hold one per agent;
@@ -73,6 +72,10 @@ func (s *Selector) followChain(chain []domain.EgressMethod) {
 // egress. recover is used only on a fallback to probe the preferred egress — for a
 // throughput failover it should test the preferred egress's throughput, not just
 // its reachability, so a still-throttled path is not promoted back.
+//
+// While WARP is active and does not work the exit holds its clients. So where WARP is
+// the fallback, it is entered only if recover finds it working, and left for the
+// preferred egress when it is classified blocked.
 func (s *Selector) Step(ctx context.Context, chain []domain.EgressMethod, class domain.EgressReachability, throughputDegraded bool, recover RecoverProbe) domain.EgressMethod {
 	if len(chain) == 0 {
 		return s.active
@@ -84,11 +87,18 @@ func (s *Selector) Step(ctx context.Context, chain []domain.EgressMethod, class 
 		// On the preferred egress: demote on a confirmed block OR a sustained
 		// throughput collapse, if a fallback exists.
 		if class == domain.EgressReachBlocked || throughputDegraded {
-			if next, ok := nextAfter(chain, s.active); ok {
+			if next, ok := nextAfter(chain, s.active); ok && (next != domain.EgressWARP || works(ctx, recover)) {
 				s.active = next
 				s.recovers = 0
 			}
 		}
+		return s.active
+	}
+
+	if class == domain.EgressReachBlocked {
+		// The fallback is the one that is blocked, and only WARP is ever classified.
+		s.active = preferred
+		s.recovers = 0
 		return s.active
 	}
 
@@ -97,7 +107,7 @@ func (s *Selector) Step(ctx context.Context, chain []domain.EgressMethod, class 
 	if threshold <= 0 {
 		threshold = DefaultRecoverPasses
 	}
-	if recover != nil && recover(ctx) {
+	if works(ctx, recover) {
 		s.recovers++
 		if s.recovers >= threshold {
 			s.active = preferred
@@ -109,13 +119,17 @@ func (s *Selector) Step(ctx context.Context, chain []domain.EgressMethod, class 
 	return s.active
 }
 
+func works(ctx context.Context, probe RecoverProbe) bool { return probe != nil && probe(ctx) }
+
 // EffectiveSpec returns spec adjusted so the data plane converges to the active
 // egress: Egress set to active, and routing pointing client traffic at wgcf only
 // when active is WARP (empty otherwise — direct egress runs no policy routing). The
 // EgressChain is preserved, so the WARP planner keeps wgcf up while WARP remains a
-// candidate. A no-op when active already matches the preferred egress in spec.
+// candidate. A no-op when active already matches the preferred egress in spec, unless
+// that is WARP with no interface named: an exit with no master to peer with gets no
+// routing intent, and its lifeline clients would leave by the uplink.
 func EffectiveSpec(spec domain.NodeSpec, active domain.EgressMethod) domain.NodeSpec {
-	if active == "" || active == spec.Egress {
+	if active == "" || (active == spec.Egress && (active != domain.EgressWARP || spec.Routing.EgressInterface != "")) {
 		return spec
 	}
 	eff := spec

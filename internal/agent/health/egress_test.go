@@ -2,6 +2,8 @@ package health
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/shidoh/wgfleet/internal/domain"
@@ -85,6 +87,40 @@ func TestEgressClassifierRecoveryResetsStreak(t *testing.T) {
 	// A single fresh failure is transient again, not immediately blocked.
 	if class, _ := c.Classify(ctx, warpEgress(false), confirmStub(false, "stale")); class != domain.EgressReachDegraded {
 		t.Errorf("post-recovery single failure must be degraded, got %q", class)
+	}
+}
+
+// A WARP component that fails counts like a failed probe, in the same streak, and past
+// the threshold needs no confirmation: a tunnel that handshakes while its route cannot
+// be installed still carries nobody.
+func TestEgressClassifierCountsAFailedComponent(t *testing.T) {
+	c := EgressClassifier{Threshold: 3}
+	ctx := context.Background()
+	down := errors.New("wgcf register: exit status 1")
+
+	for i, step := range []func() (domain.EgressReachability, *domain.HealthCheck){
+		func() (domain.EgressReachability, *domain.HealthCheck) { return c.Fail(down) },
+		func() (domain.EgressReachability, *domain.HealthCheck) {
+			return c.Classify(ctx, warpEgress(false), confirmStub(false, "should not run yet"))
+		},
+	} {
+		if class, chk := step(); class != domain.EgressReachDegraded || !chk.OK {
+			t.Fatalf("failure %d = %q / %+v, want transient", i+1, class, chk)
+		}
+	}
+	class, chk := c.Fail(down)
+	if class != domain.EgressReachBlocked || chk.OK {
+		t.Fatalf("third failure = %q / %+v, want blocked", class, chk)
+	}
+	if !strings.Contains(chk.Detail, down.Error()) {
+		t.Errorf("detail %q does not name the failure", chk.Detail)
+	}
+
+	if class, _ := c.Classify(ctx, warpEgress(true), nil); class != domain.EgressReachOK {
+		t.Fatalf("recovery = %q, want ok", class)
+	}
+	if class, _ := c.Fail(down); class != domain.EgressReachDegraded {
+		t.Errorf("one failure after a recovery = %q, want transient", class)
 	}
 }
 

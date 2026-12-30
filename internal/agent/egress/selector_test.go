@@ -175,3 +175,37 @@ func TestSelectorKeepsAFallbackTheChainStillLists(t *testing.T) {
 		t.Errorf("Step = %q, want the fallback kept", got)
 	}
 }
+
+// With direct preferred and WARP as the fallback, the exit holds its clients for as long
+// as it sits on a WARP that does not work. It must not go there, and must not stay.
+func TestSelectorDoesNotSitOnABrokenWARPFallback(t *testing.T) {
+	ctx := context.Background()
+	directWARP := []domain.EgressMethod{domain.EgressDirect, domain.EgressWARP}
+
+	var s Selector
+	if got := s.Step(ctx, directWARP, "", true, recoverer(false)); got != domain.EgressDirect {
+		t.Fatalf("a throttled direct egress failed over to a dead WARP: %q", got)
+	}
+	if got := s.Step(ctx, directWARP, "", true, recoverer(true)); got != domain.EgressWARP {
+		t.Fatalf("a throttled direct egress did not fail over to a working WARP: %q", got)
+	}
+	if got := s.Step(ctx, directWARP, domain.EgressReachDegraded, false, recoverer(false)); got != domain.EgressWARP {
+		t.Fatalf("a transient failure left the fallback: %q", got)
+	}
+	if got := s.Step(ctx, directWARP, domain.EgressReachBlocked, false, recoverer(false)); got != domain.EgressDirect {
+		t.Errorf("stayed on a blocked WARP fallback: %q", got)
+	}
+}
+
+// An exit with no master to peer with gets no routing intent, and may still serve
+// lifeline clients that are to leave through WARP.
+func TestEffectiveSpecNamesTheWARPInterfaceWhenTheSpecDoesNot(t *testing.T) {
+	spec := domain.NodeSpec{Egress: domain.EgressWARP}
+	if got := EffectiveSpec(spec, domain.EgressWARP).Routing.EgressInterface; got != WARPInterface {
+		t.Errorf("egress interface = %q, want %q", got, WARPInterface)
+	}
+	spec.Egress = domain.EgressDirect
+	if got := EffectiveSpec(spec, domain.EgressDirect).Routing.EgressInterface; got != "" {
+		t.Errorf("direct egress got the interface %q", got)
+	}
+}

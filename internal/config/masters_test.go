@@ -135,7 +135,7 @@ func directCIDRs(n int) []string {
 
 // An exit's direct rules are the base master's direct_cidrs, the management
 // CIDRs and one host route per other master, each on its own priority. Past the
-// cap a policy-routed exit cannot apply its routing at all. That is said, loudly
+// cap a policy-routed exit routes only the first ones direct. That is said, loudly
 // — and never refused: such a manifest starts today (a fleet of direct-egress
 // exits runs fine over the count), so it has to start after the upgrade too.
 func TestExitDirectRuleWarnings(t *testing.T) {
