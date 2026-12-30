@@ -15,8 +15,12 @@ jobs:
   # Format, vet, build and the unprivileged test suite run on the maintainer's
   # self-hosted runner scale set (label `sln`): a persistent Go cache turns the
   # nine-minute race run into seconds.
-  # Pull requests run on GitHub-hosted runners: a PR from a fork is untrusted
-  # code and must never execute on the self-hosted runners.
+  # Pull requests run on GitHub-hosted runners. That is a default, not a guard: a
+  # pull request runs its own copy of this file and can change `runs-on`. What
+  # keeps untrusted code off the self-hosted runners is the repository setting
+  # that holds fork pull requests for approval, so read a pull request's changes
+  # under .github/ before approving its run. Releases are not built on those
+  # runners (see release.yml).
   build-test:
     runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'sln' }}
     steps:

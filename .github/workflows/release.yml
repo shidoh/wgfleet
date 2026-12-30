@@ -32,12 +32,16 @@ permissions:
   contents: write          # needed to create the release and upload assets
 
 jobs:
-  # Build, verify and publish on the maintainer's self-hosted runner scale set
-  # (label `sln`). The announcement stays on a GitHub-hosted runner: Telegram is
-  # not reachable from there.
+  # Build, verify and publish on a GitHub-hosted runner: a fresh VM for every job.
+  # Not on the self-hosted scale set (label `sln`): a pull request can change its
+  # own workflow to ask for that label, and the runners there keep a Go cache
+  # between jobs, so a binary built on them could carry something a pull request
+  # left behind.
   build:
-    runs-on: sln
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    # Every run is cold: the race suite alone takes about ten minutes without a
+    # cache, and vet and the two architectures compile on top of it.
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -54,25 +58,15 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
-          # actions/cache uploads GOMODCACHE to GitHub after the job (~75 s); our
-          # runners keep it on a persistent volume, so skip that there.
-          cache: ${{ runner.environment != 'self-hosted' }}
+          # No cache on purpose. A tag run can restore what runs on main saved, and
+          # those include jobs on the self-hosted runners. Modules are downloaded
+          # again and checked against go.sum; everything is compiled from source.
+          cache: false
 
       # A tag can sit on a commit CI never saw: ci.yml runs on push-to-main and PRs
       # only, and workflow_dispatch will happily tag HEAD. Publishing binaries that
       # nothing verified — to anyone who installs them — is the one place where a
       # green tree is not optional.
-      - name: Build tools (a stock actions-runner image has no make, C compiler or gh; a no-op on our own image)
-        if: runner.environment == 'self-hosted'
-        run: |
-          if ! command -v gcc >/dev/null || ! command -v make >/dev/null || ! command -v gh >/dev/null; then
-            sudo mkdir -p -m 755 /etc/apt/keyrings
-            curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
-            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
-            sudo apt-get update -q
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q gcc libc6-dev make gh
-          fi
-          gcc --version | head -1; make --version | head -1; gh --version | head -1
       - name: Verify before publishing
         run: |
           unformatted="$(gofmt -l cmd internal)"
@@ -80,7 +74,9 @@ jobs:
             echo "These files need gofmt:"; echo "$unformatted"; exit 1
           fi
           go vet ./...
-          go test -race -timeout 10m ./...
+          # The limit is per package, and the slowest one needs close to nine
+          # minutes without a cache; ten left no room for a slower machine.
+          go test -race -timeout 20m ./...
 
       - name: Resolve build identity
         run: |
