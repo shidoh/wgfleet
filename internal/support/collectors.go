@@ -51,6 +51,7 @@ func NodeCollectors(role string) []Collector {
 		{File: "network.txt", Name: "namespace routing table", Cmd: "ip route show table 51822"},
 		{File: "network.txt", Name: "mihomo network mode", Cmd: "docker inspect -f '{{.HostConfig.NetworkMode}}' mihomo"},
 		{File: "network.txt", Name: "namespace move state", Cmd: "cat /etc/wgfleet/netns-move.json"},
+		{File: "network.txt", Name: "exit tier state", Cmd: "cat /var/lib/wgfleet/exit-tier.json"},
 		{File: "network.txt", Name: "nft ruleset inside mihomo's namespace", Cmd: "nsenter --net=/proc/$(docker inspect -f '{{.State.Pid}}' mihomo)/ns/net nft list ruleset"},
 		{File: "network.txt", Name: "listening sockets inside mihomo's namespace", Cmd: "nsenter --net=/proc/$(docker inspect -f '{{.State.Pid}}' mihomo)/ns/net ss -ltnup"},
 		{File: "network.txt", Name: "awg show", Cmd: "awg show"},

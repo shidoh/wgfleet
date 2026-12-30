@@ -43,6 +43,9 @@ type Paths struct {
 	// terminal verdict, so a restart does not hand a node that has already been
 	// judged unfit a fresh set of three flips.
 	NetnsMoveState string
+	// TierState is where the exit-tier decision and its hold survive an agent restart
+	// (see tierRecord). Beside the agent's other runtime state, not the config.
+	TierState string
 	// SynthConf is the prober's device config, in `awg setconf` form.
 	SynthConf string
 	// ASBlacklist is the scanner feed cache. Under /var/lib like the exit's, so a
@@ -77,6 +80,7 @@ func DefaultPaths() Paths {
 		ClientWGKey:    "/etc/wgfleet/client-wg.key",
 		SynthKey:       "/etc/wgfleet/client-wg-synth.key",
 		NetnsMoveState: "/etc/wgfleet/netns-move.json",
+		TierState:      "/var/lib/wgfleet/exit-tier.json",
 		SynthConf:      "/etc/wgfleet/client-wg-synth.conf",
 		ASBlacklist:    "/var/lib/wgfleet/as-blacklist.lst",
 	}
@@ -105,6 +109,7 @@ func PathsUnder(dir string) Paths {
 		ClientWGKey:      filepath.Join(dir, "client-wg.key"),
 		SynthKey:         filepath.Join(dir, "client-wg-synth.key"),
 		NetnsMoveState:   filepath.Join(dir, "netns-move.json"),
+		TierState:        filepath.Join(dir, "exit-tier.json"),
 		SynthConf:        filepath.Join(dir, "client-wg-synth.conf"),
 		ASBlacklist:      filepath.Join(dir, "as-blacklist.lst"),
 	}

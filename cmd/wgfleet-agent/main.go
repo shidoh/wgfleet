@@ -303,7 +303,11 @@ func run() error {
 		a.camoGate = camouflage.NewGate(a.camoPaths().StatePath())
 	}
 	if role == domain.RoleMaster {
-		a.tier = master.NewTierSelector(a.log)
+		if *plan {
+			a.tier = master.NewReadOnlyTierSelectorAt(a.log, a.masterPaths().TierState)
+		} else {
+			a.tier = master.NewTierSelectorAt(a.log, a.masterPaths().TierState)
+		}
 		// One per process, like the tier selector and for the same reason: it has to
 		// remember how many times it has already tried and failed.
 		a.netnsMove = master.NewNetnsMove(a.masterPaths().NetnsMoveState)
