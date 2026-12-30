@@ -127,25 +127,32 @@ func (p realityPortalPlanner) Plan(ctx context.Context, spec domain.NodeSpec) ([
 	if err != nil {
 		return nil, err
 	}
-	actions := []reconcile.Action{composeFile, cfgFile}
+	loaded := reconcile.NewConfigReceipt(p.configPath, []byte(cfg))
+	// Also a config an earlier pass wrote and never got xray to load.
+	stale := cfgFile.Changes() || !loaded.Applied()
+	actions := []reconcile.Action{composeFile, loaded.Before(cfgFile, "restart")}
+	composeApplied := reconcile.ComposeApplied(p.composePath, []byte(composeYAML))
 	switch {
-	case composeFile.Changes() || !reconcile.ComposeApplied(p.composePath, []byte(composeYAML)):
+	case composeFile.Changes() || !composeApplied:
 		// Also a file no `up -d` ever applied (killed mid-pass, image not pulled):
 		// the running containers may still be the previous definition.
-		actions = append(actions, reconcile.ComposeUpAction("bring reality portal up", p.composePath, []byte(composeYAML)))
-		if cfgFile.Changes() && !composeFile.Changes() && p.isUp(ctx) {
+		up := reconcile.ComposeUpAction("bring reality portal up", p.composePath, []byte(composeYAML))
+		if stale && (!composeFile.Changes() || composeApplied) && p.isUp(ctx) {
 			// An unchanged definition makes `up -d` a no-op for a running container,
 			// so it would not reread the config. A stopped one starts with it.
-			actions = append(actions, reconcile.ExecAction("restart reality portal",
-				"docker", "compose", "-f", p.composePath, "restart", "xray"))
+			actions = append(actions, up, loaded.LoadedBy(reconcile.ExecAction("restart reality portal",
+				"docker", "compose", "-f", p.composePath, "restart", "xray")))
+		} else {
+			actions = append(actions, loaded.LoadedBy(up))
 		}
-	case cfgFile.Changes() && p.isUp(ctx):
+	case stale && p.isUp(ctx):
 		// xray has no hot reload: every bridge redials, ~7 s. Only a running
 		// container: compose restart leaves a stopped one stopped.
-		actions = append(actions, reconcile.ExecAction("restart reality portal",
-			"docker", "compose", "-f", p.composePath, "restart", "xray"))
+		actions = append(actions, loaded.LoadedBy(reconcile.ExecAction("restart reality portal",
+			"docker", "compose", "-f", p.composePath, "restart", "xray")))
 	case !p.isUp(ctx):
-		actions = append(actions, reconcile.ComposeUpAction("bring reality portal up (was down)", p.composePath, []byte(composeYAML)))
+		actions = append(actions, loaded.LoadedBy(
+			reconcile.ComposeUpAction("bring reality portal up (was down)", p.composePath, []byte(composeYAML))))
 	default:
 		actions = append(actions, reconcile.NoChangeAction("reality portal", "xray-portal already up"))
 	}

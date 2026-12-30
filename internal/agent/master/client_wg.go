@@ -110,7 +110,10 @@ func (p clientWGPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconc
 	}
 
 	actions := []reconcile.Action{file}
-	backend := cw.ResolvedBackend()
+	// The [Interface] section is fixed when the device is created, and nothing below
+	// compares it with the kernel: the receipt remembers a bounce that failed or was
+	// never reached.
+	loaded := reconcile.NewConfigReceipt(p.confPath, []byte(wg.InterfaceSection(cfg)))
 	claim, err := reconcile.FileAction(p.claimPath(), []byte(claimContents), 0o600, nil)
 	if err != nil {
 		return nil, err
@@ -148,8 +151,12 @@ func (p clientWGPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconc
 			fmt.Sprintf("the spec has no clients: removing all %d live peer(s)", live)))
 	}
 
-	// Past every deferral: whatever the last pass declined to do, it is doing it now.
-	actions = append(actions, p.clearDeferred())
+	// Past every deferral. The marker is cleared only by what makes it untrue: peer
+	// edits that went through, a bring-up that succeeded, or a converged interface.
+	bounce := func(why string) []reconcile.Action {
+		out := append([]reconcile.Action{loaded.Before(file, "restart")}, actions[1:]...)
+		return append(out, p.applyActions(cw.ResolvedBackend(), loaded, why)...)
+	}
 
 	peersMatch, _ := p.servesDesiredPeers(&rendered)
 	// Before deciding to recreate the device: can this be done as a peer edit?
@@ -160,19 +167,24 @@ func (p clientWGPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconc
 	// be applied any other way. It is not a fair price for adding one peer, and the
 	// upgrade that introduces the path prober adds exactly one: every client on the
 	// fleet would have paid for a measurement peer.
-	if (file.Changes() || !peersMatch) && p.isUp() {
+	// Not on a device whose [Interface] section was never loaded: that one needs the
+	// bounce whatever its peers are.
+	if (file.Changes() || !peersMatch) && p.isUp() && loaded.Applied() {
 		if delta := p.peerDeltaActions(&rendered, prevCfg, cfg); delta != nil {
-			return append(actions, delta...), nil
+			return append(append(actions, delta...), p.clearDeferred()), nil
 		}
 	}
 	switch {
 	case file.Changes():
-		return append(actions, p.applyActions(backend, "config changed")...), nil
+		return bounce("config changed"), nil
 	case !p.isUp():
-		return append(actions, p.applyActions(backend, "interface was down")...), nil
+		return bounce("interface was down"), nil
+	case !loaded.Applied():
+		return bounce("the config on disk was never loaded"), nil
 	case !peersMatch:
-		return append(actions, p.applyActions(backend, "live peers do not match the spec")...), nil
+		return bounce("live peers do not match the spec"), nil
 	}
+	actions = append(actions, p.clearDeferred())
 
 	// Converged. An interface that is up and serving our peers without a claim is
 	// the upgrade path from a build predating the claim: record it.
@@ -187,9 +199,14 @@ func (p clientWGPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconc
 // best-effort ON PURPOSE: this planner runs early, and the reconcile engine stops
 // the whole pass at the first failed action. A client interface that will not come
 // up must not also freeze mihomo, the master NAT, DOCKER-USER, blocky and the
-// VLESS inbound. The failure is visible as a warning and as the client-wg health
-// check going red, and the next pass retries.
-func (p clientWGPlanner) applyActions(backend domain.ClientWGBackend, why string) []reconcile.Action {
+// VLESS inbound.
+//
+// Best-effort must not mean unnoticed, though. A failed down/up leaves the interface
+// up on its previous config, which the link and the claim both report as healthy. So
+// the deferral marker is armed before the bounce and cleared by the bring-up, as on
+// the exit's lifeline: the client-wg health check stays red until it succeeds. And
+// loaded, still pending, makes the next pass try again.
+func (p clientWGPlanner) applyActions(backend domain.ClientWGBackend, loaded reconcile.ConfigReceipt, why string) []reconcile.Action {
 	// The claim is a RECEIPT for a successful bring-up, not a record that one was
 	// attempted: the client-wg-owned health check and the peer-edit path read it as
 	// proof the agent carries the interface, so a failed `awg-quick up` must not
@@ -197,12 +214,13 @@ func (p clientWGPlanner) applyActions(backend domain.ClientWGBackend, why string
 	//
 	// OnApplied fires only when the exec really succeeded; BestEffort then keeps a
 	// failure from aborting the pass, which is why the order matters.
+	d := p.deferral()
 	up := wgiface.QuickAction(backend, "up", p.confPath, false, "bring the client interface up: "+why).
-		OnApplied(p.recordClaim).
-		BestEffort()
+		OnApplied(p.recordClaim)
 	return []reconcile.Action{
+		d.Arm("the last attempt to apply the client interface did not complete: " + why),
 		wgiface.QuickAction(backend, "down", p.confPath, true, "bring the client interface down (if up): "+why),
-		up,
+		d.ClearedBy(loaded.LoadedBy(up)).BestEffort(),
 	}
 }
 

@@ -30,6 +30,17 @@ import (
 // silently widened the mode would expose one WireGuard private key per exit.
 const mihomoConfigMode = 0o600
 
+// directNetworksMode is the same for direct-networks.yaml, which holds no secret.
+const directNetworksMode = 0o644
+
+// What a written config still needs before mihomo runs it, as its receipt records it
+// (reconcile.ConfigReceipt). A pass that finishes the job repeats the same step: a
+// restart drops every client connection, and a reload cannot re-init a proxy.
+const (
+	mihomoStepReload  = "reload"
+	mihomoStepRestart = "restart"
+)
+
 type mihomoPlanner struct {
 	paths      Paths
 	privateKey string
@@ -226,13 +237,21 @@ func (p mihomoPlanner) Plan(ctx context.Context, spec domain.NodeSpec) ([]reconc
 	if err != nil {
 		return nil, err
 	}
-	directAction, err := reconcile.FileAction(p.paths.DirectNetworks, []byte(direct), 0o644, nil)
+	directAction, err := reconcile.FileAction(p.paths.DirectNetworks, []byte(direct), directNetworksMode, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	actions := []reconcile.Action{configAction, directAction}
-	if configAction.Changes() || directAction.Changes() {
+	oldDirect, _ := os.ReadFile(p.paths.DirectNetworks)
+	loaded := reconcile.NewConfigReceipt(p.paths.MihomoConfig, []byte(cfg), []byte(direct))
+	written := configAction.Changes() || directAction.Changes()
+	if !written && loaded.Applied() {
+		return []reconcile.Action{configAction, directAction,
+			reconcile.NoChangeAction("mihomo", "config already current")}, nil
+	}
+	apply := mihomoApply{cfg: []byte(cfg), prevCfg: oldCfg, prevDirect: oldDirect, written: written, loaded: loaded,
+		why: "nothing on disk; an earlier pass wrote this config and mihomo never loaded it"}
+	if written {
 		// A wireguard-proxy change (AmneziaWG params/keys/endpoint/MTU) needs a full
 		// container restart — a Clash API hot reload does not re-init the proxy's
 		// device. Routine changes (drain, rules, DNS, direct-networks) hot-reload so
@@ -241,21 +260,60 @@ func (p mihomoPlanner) Plan(ctx context.Context, spec domain.NodeSpec) ([]reconc
 		// proxies do: a reload accepts a moved bind-address, reports success and
 		// re-opens nothing, so mihomo goes on listening where it was while the rules
 		// point at where it is supposed to be.
-		changed := mihomo.ChangedProxies(oldCfg, []byte(cfg))
-		changed = append(changed, mihomo.ChangedListeners(oldCfg, []byte(cfg))...)
+		apply.changed = append(mihomo.ChangedProxies(oldCfg, []byte(cfg)),
+			mihomo.ChangedListeners(oldCfg, []byte(cfg))...)
 		// Name what moved, as key paths. The rendered config is not kept, so once the
 		// file is overwritten this line in the journal is the only record of why
 		// mihomo was asked to reload — and a reload is never free (see the
 		// leaked-device planner below).
-		why := mihomo.DescribeChange(oldCfg, []byte(cfg))
+		apply.why = mihomo.DescribeChange(oldCfg, []byte(cfg))
 		if directAction.Changes() {
-			why = strings.TrimPrefix(why+"; direct-networks.yaml", "; ")
+			apply.why = strings.TrimPrefix(apply.why+"; direct-networks.yaml", "; ")
 		}
-		actions = append(actions, p.applyConfigAction(spec, []byte(cfg), oldCfg, changed, why).OnApplied(p.disturbed))
-	} else {
-		actions = append(actions, reconcile.NoChangeAction("mihomo", "config already current"))
 	}
-	return actions, nil
+	// The comparison above is with the file on disk. When an earlier pass left that
+	// file unloaded, mihomo runs something older, and what THAT change needed is
+	// still owed: a reload now would leave its proxies as they were.
+	owed := loaded.PendingStep()
+	apply.restart = len(apply.changed) > 0 || owed == mihomoStepRestart || (!written && owed != mihomoStepReload)
+	step := mihomoStepReload
+	if apply.restart {
+		step = mihomoStepRestart
+	}
+	return []reconcile.Action{
+		loaded.Before(configAction, step),
+		loaded.Before(directAction, step),
+		loaded.LoadedBy(p.applyConfigAction(spec, apply)).OnApplied(p.disturbed),
+	}, nil
+}
+
+// mihomoApply is one config on its way into mihomo.
+type mihomoApply struct {
+	cfg []byte
+	// prevCfg and prevDirect are the files as this pass found them; written says it
+	// replaces at least one.
+	prevCfg, prevDirect []byte
+	written             bool
+	loaded              reconcile.ConfigReceipt
+	// restart is set when a hot reload would not be enough; changed names the proxies
+	// and listeners that make it so, empty when an earlier pass owes the restart.
+	restart bool
+	changed []string
+	why     string
+}
+
+// restorePrevious puts back the files this pass replaced, and their receipt.
+func (p mihomoPlanner) restorePrevious(a mihomoApply) error {
+	if err := reconcile.AtomicWrite(p.paths.MihomoConfig, a.prevCfg, mihomoConfigMode); err != nil {
+		return err
+	}
+	if len(a.prevDirect) == 0 {
+		return nil // no complete previous state: the receipt stays pending
+	}
+	if err := reconcile.AtomicWrite(p.paths.DirectNetworks, a.prevDirect, directNetworksMode); err != nil {
+		return err
+	}
+	return a.loaded.Restore()
 }
 
 // applyConfigAction makes a running mihomo pick up the freshly written config. It
@@ -264,14 +322,19 @@ func (p mihomoPlanner) Plan(ctx context.Context, spec domain.NodeSpec) ([]reconc
 // everyone), and falls back to `docker compose restart mihomo` only when the API is
 // unreachable (mihomo down / mid-start). A config the controller actively REJECTS is
 // surfaced as an error WITHOUT a restart, so the previous good config keeps running —
-// and prevCfg (the bytes that were on disk before this pass overwrote them) is put
-// BACK, so disk and the running config agree again. Leaving the rejected bytes on
-// disk would be a delayed-action failure: the pass merely errors, but the next
+// and the files as they were on disk before this pass overwrote them are put BACK, so
+// disk and the running config agree again. Leaving the rejected bytes on disk would be
+// a delayed-action failure: the pass merely errors, but the next
 // restart for an unrelated reason (host reboot, compose planner, mihomoRedirPlanner's
 // rebind self-heal, mihomoWGDupPlanner) loads the bad file and drops the data plane
-// far from the change that caused it. prevCfg empty (first ever write) ⇒ nothing to
-// roll back to, so the file is left as-is and only the rejection is reported.
-func (p mihomoPlanner) applyConfigAction(spec domain.NodeSpec, cfgYAML, prevCfg []byte, changedProxies []string, why string) reconcile.Action {
+// far from the change that caused it. Nothing to roll back to (first ever write, or a
+// pass that only retries what is already on disk) ⇒ the file is left as-is and only
+// the rejection is reported.
+//
+// Its receipt goes back with the files, so a rejected config is offered once per pass
+// for as long as the spec asks for it, and never becomes a restart.
+func (p mihomoPlanner) applyConfigAction(spec domain.NodeSpec, a mihomoApply) reconcile.Action {
+	why := a.why
 	if why == "" {
 		why = "<no difference found>"
 	}
@@ -294,17 +357,19 @@ func (p mihomoPlanner) applyConfigAction(spec domain.NodeSpec, cfgYAML, prevCfg 
 	// The summary NAMES the proxies. A restart drops every client connection and
 	// every UDP NAT entry, so "why" belongs in the record: without it a master can
 	// bounce twice in a minute and nothing on the box can say which proxy moved.
-	if len(changedProxies) > 0 {
+	if a.restart {
+		reason := "(an earlier restart did not complete)"
+		if len(a.changed) > 0 {
+			reason = "(proxy definitions changed, hot reload can't re-init the device): " + strings.Join(a.changed, ", ")
+		}
 		return reconcile.CustomAction(reconcile.ActionUpdate, "mihomo",
-			"restart mihomo (proxy definitions changed, hot reload can't re-init the device): "+
-				strings.Join(changedProxies, ", ")+" — changed: "+why,
-			"docker compose restart mihomo", restart)
+			"restart mihomo "+reason+" — changed: "+why, "docker compose restart mihomo", restart)
 	}
 
 	display := fmt.Sprintf("PUT http://%s/configs (hot reload; fallback: docker compose restart mihomo)",
 		orPlaceholder(addr, "<external-controller>"))
 	apply := func(ctx context.Context) error {
-		err := reload(ctx, addr, secret, cfgYAML)
+		err := reload(ctx, addr, secret, a.cfg)
 		switch {
 		case err == nil:
 			return nil
@@ -319,10 +384,10 @@ func (p mihomoPlanner) applyConfigAction(spec domain.NodeSpec, cfgYAML, prevCfg 
 		default:
 			// Reachable but rejected the config: leave the old config running AND
 			// restore it on disk, so a later restart cannot resurrect the rejection.
-			if len(prevCfg) == 0 {
+			if !a.written || len(a.prevCfg) == 0 {
 				return err
 			}
-			if rerr := reconcile.AtomicWrite(p.paths.MihomoConfig, prevCfg, mihomoConfigMode); rerr != nil {
+			if rerr := p.restorePrevious(a); rerr != nil {
 				return fmt.Errorf("mihomo rejected the config (%w) and restoring the previous one failed: %v", err, rerr)
 			}
 			return fmt.Errorf("%w (previous config restored on disk)", err)

@@ -102,6 +102,19 @@ func applyPlan(t *testing.T, p clientWGPlanner, spec domain.NodeSpec) {
 	_, _ = eng.Reconcile(context.Background(), spec, reconcile.ModeApply)
 }
 
+// convergePlan is applyPlan on a node where awg-quick works. A pass whose bring-up
+// failed is NOT converged, so a test about the passes after a good one starts here.
+func convergePlan(t *testing.T, p clientWGPlanner, spec domain.NodeSpec) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "awg-quick"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	applyPlan(t, p, spec)
+	t.Setenv("PATH", t.TempDir())
+}
+
 func TestClientWGPlannerRendersAndRaises(t *testing.T) {
 	p := clientPlanner(t, false)
 	actions, err := p.Plan(context.Background(), managedSpec(t))
@@ -138,7 +151,7 @@ func TestClientWGPlannerRendersAndRaises(t *testing.T) {
 func TestClientWGPlannerIdempotent(t *testing.T) {
 	p := clientPlanner(t, true)
 	spec := managedSpec(t)
-	applyPlan(t, p, spec)
+	convergePlan(t, p, spec)
 	second, err := p.Plan(context.Background(), spec)
 	if err != nil {
 		t.Fatalf("second plan: %v", err)
@@ -255,8 +268,8 @@ func TestClientWGDeferralIsVisibleToTheHealthCheck(t *testing.T) {
 		t.Error("the health check reports green while the planner is refusing the spec")
 	}
 
-	// Fixing the manifest clears it.
-	applyPlan(t, p, spec)
+	// Fixing the manifest clears it, once the interface has been brought up on it.
+	convergePlan(t, p, spec)
 	if _, err := os.Stat(p.deferredPath()); !os.IsNotExist(err) {
 		t.Error("the deferral survived a pass that applied the spec")
 	}
@@ -360,7 +373,7 @@ func TestClientWGPlannerReclaimsAnInterfaceServingOtherPeers(t *testing.T) {
 	p := clientPlanner(t, true)
 	p.ifacePeers = func(string) ([]string, error) { return []string{"c29tZWJvZHktZWxzZXMtcGVlci0wMDAwMDAwMDAw"}, nil }
 	spec := managedSpec(t)
-	applyPlan(t, p, spec)
+	convergePlan(t, p, spec)
 
 	actions, err := p.Plan(context.Background(), spec)
 	if err != nil {
@@ -381,7 +394,7 @@ func TestClientWGPlannerConvergedWhenPeersMatch(t *testing.T) {
 	spec := managedSpec(t)
 	want := spec.Master.ClientWG.Clients[0].PublicKey
 	p.ifacePeers = func(string) ([]string, error) { return []string{want}, nil }
-	applyPlan(t, p, spec)
+	convergePlan(t, p, spec)
 
 	actions, err := p.Plan(context.Background(), spec)
 	if err != nil {
@@ -581,7 +594,7 @@ func TestClientInterfaceCarriesTheProberAndDoesNotCallItDrift(t *testing.T) {
 	// applyPlan, not applyNonExec: the interface config is rendered with a redactor,
 	// so its Display is the REDACTED text. Writing that back would leave a file that
 	// never matches the render and an interface that is "changed" on every pass.
-	applyPlan(t, p, spec)
+	convergePlan(t, p, spec)
 	rendered, err := os.ReadFile(conf)
 	if err != nil {
 		t.Fatalf("read rendered config: %v", err)
@@ -611,7 +624,7 @@ func TestClientInterfaceCarriesTheProberAndDoesNotCallItDrift(t *testing.T) {
 func TestAddingAPeerDoesNotRecreateTheInterface(t *testing.T) {
 	p := clientPlanner(t, true)
 	spec := managedSpec(t)
-	applyPlan(t, p, spec)
+	convergePlan(t, p, spec)
 	claimIt(t, p)
 
 	// The interface is up and serves exactly today's peers. The next pass adds one.
@@ -646,7 +659,7 @@ func TestAddingAPeerDoesNotRecreateTheInterface(t *testing.T) {
 func TestAForeignPeerListStillRecreatesTheInterface(t *testing.T) {
 	p := clientPlanner(t, true)
 	spec := managedSpec(t)
-	applyPlan(t, p, spec)
+	convergePlan(t, p, spec)
 	claimIt(t, p)
 	p.ifacePeers = func(string) ([]string, error) {
 		return []string{"c29tZWJvZHktZWxzZXMtcGVlci0wMDAwMDAwMDAw"}, nil
@@ -662,7 +675,7 @@ func TestAForeignPeerListStillRecreatesTheInterface(t *testing.T) {
 func TestAnInterfaceChangeStillRecreatesTheInterface(t *testing.T) {
 	p := clientPlanner(t, true)
 	spec := managedSpec(t)
-	applyPlan(t, p, spec)
+	convergePlan(t, p, spec)
 	claimIt(t, p)
 	existing := spec.Master.ClientWG.Clients[0].PublicKey
 	p.ifacePeers = func(string) ([]string, error) { return []string{existing}, nil }
