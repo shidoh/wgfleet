@@ -243,27 +243,26 @@ func TestTierRecordsStandbyHealth(t *testing.T) {
 	}
 }
 
-// Once the reserve is carrying traffic it is warm by definition, and the primary is
-// already probed every pass as the recovery check — warming again would double the
-// probe load for nothing.
-func TestTierDoesNotWarmWhileReserveIsActive(t *testing.T) {
+// A reserve that carries traffic is judged like any active tier: every pass, so that
+// its death is noticed, but only up to its first usable member, not in full sweeps.
+func TestTierChecksTheActiveReserveWithoutSweepingIt(t *testing.T) {
 	hits := map[string]int{}
-	table := map[string][2]int{"vn1": {0, 4}, "vn2": {0, 4}, "1cnode004": {4, 4}}
+	table := map[string][2]int{"vn1": {0, 4}, "vn2": {0, 4}, "1cnode004": {4, 4}, "exit-nl-1": {4, 4}}
 	s := newTestSelector(countingProbe(table, hits))
 	s.minHold = 0
+	tier := []string{"1cnode004", "exit-nl-1"}
 	for range defaultTierFailStreak {
-		s.active(primary, reserve)
+		s.active(primary, tier)
 	}
 	if !s.reserveActive {
 		t.Fatal("expected failover to the reserve tier")
 	}
-	before := hits["1cnode004"]
+	before := hits["1cnode004"] + hits["exit-nl-1"]
 	for range 6 {
-		s.active(primary, reserve)
+		s.active(primary, tier)
 	}
-	if hits["1cnode004"] != before {
-		t.Fatalf("reserve probed %d more times while ACTIVE; it is warm by definition",
-			hits["1cnode004"]-before)
+	if got := hits["1cnode004"] + hits["exit-nl-1"] - before; got != 6 {
+		t.Fatalf("the active reserve was probed %d times in 6 passes, want one member per pass", got)
 	}
 }
 
