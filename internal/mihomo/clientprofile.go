@@ -53,10 +53,10 @@ func isReservedProfileName(name string) bool {
 // is matched BEFORE these.
 var clientPrivateRanges = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8"}
 
-// clientBootstrapResolvers resolve the proxy servers' own names (an endpoint may
+// ClientBootstrapResolvers resolve the proxy servers' own names (an endpoint may
 // be a DNS name) and nothing else. They cannot be blocky: that is reached
 // THROUGH a proxy, which cannot be dialled before its server resolves.
-var clientBootstrapResolvers = []string{"77.88.8.8", "1.1.1.1"}
+var ClientBootstrapResolvers = []string{"77.88.8.8", "1.1.1.1"}
 
 // ClientDNSMode is fake-ip for one reason outside mihomo: Clash Verge Rev on
 // macOS points the system resolver at a public address — the only way the OS
@@ -224,8 +224,8 @@ func RenderClientProfile(in ClientProfileInput) (string, error) {
 			"enhanced-mode":           ClientDNSMode,
 			"fake-ip-filter-mode":     ClientFakeIPFilterMode,
 			"fake-ip-filter":          toAnySlice(ClientFakeIPFilter),
-			"default-nameserver":      toAnySlice(clientBootstrapResolvers),
-			"proxy-server-nameserver": toAnySlice(clientBootstrapResolvers),
+			"default-nameserver":      toAnySlice(ClientBootstrapResolvers),
+			"proxy-server-nameserver": toAnySlice(ClientBootstrapResolvers),
 			// Queried in parallel, first answer wins: a dead master's resolver costs
 			// a timeout on a race nobody waits for.
 			"nameserver": toAnySlice(dedupe(nameservers)),

@@ -305,7 +305,7 @@ All keys: [configuration.md#client_vless-dpi-resistant-client-transport](configu
 
 | Handout | Notes |
 |---|---|
-| **Clash config (`.yaml`)** | The recommended client on macOS. It bakes in the proxy, tun `strict-route` (without it macOS leaves RFC1918 off the tunnel) and DNS resolved over TCP :53 through the tunnel. Import into **Clash Verge Rev** and enable Tun Mode. |
+| **Clash config (`.yaml`)** | The recommended client on macOS. It bakes in the proxy, tun `strict-route` (without it macOS leaves RFC1918 off the tunnel) and the resolvers of the `.conf` and the device profile (`client_awg.dns`, else the resolver of the master or of the exits with `dns_filter`), asked over TCP :53 through the tunnel. With no resolver in the fleet it names public DNS, asked outside the tunnel. Import into **Clash Verge Rev** and enable Tun Mode. |
 | **vless:// link / QR** | Any VLESS client. Internal networks: use a device (Client devices). |
 
 `client_vless.route_through_cidrs` in the manifest controls which internal
