@@ -111,8 +111,8 @@ func hasRoute(routes string, want ...string) bool {
 }
 
 // KernelReflects reports whether the live kernel holds the rules spec asks for and the
-// floor under them. A direct-egress spec asks for nothing. It says nothing about the route through
-// the egress interface: that one comes and goes with the interface
+// floor under them. A direct-egress spec asks for nothing. It says nothing about the
+// route through the egress interface: that one comes and goes with the interface
 // (EgressRouteReflects). When it returns false the planner applies what is Pending —
 // this catches drift the state-file gate cannot (the file still matches the intent
 // while someone flushed or edited the kernel by hand, or while the pass that wrote it

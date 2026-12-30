@@ -83,6 +83,9 @@ func NewHost(t *testing.T, pool string, mark int) *Host {
 	}
 	t.Setenv("PATH", h.dir)
 	t.Setenv(dirEnv, h.dir)
+	// Under -race every process sleeps a second before it exits, and here each command is
+	// a process. This reaches the commands only: the test itself has started already.
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
 	h.save(state{Pool: pool, Mark: mark, Links: map[string]bool{}, Routes: map[string][]string{}})
 	return h
 }
