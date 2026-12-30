@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -329,8 +330,14 @@ func RenderConfig(in RenderInput) (string, error) {
 			bits = 128
 		}
 		reject := fmt.Sprintf("IP-CIDR,%s/%d,REJECT,no-resolve", bindHost, bits)
+		guards := []any{reject}
+		// Ahead of the guard: the resolver VLESS clients were handed, when it is this
+		// master's own.
+		if allow := gatewayResolverRule(in.Spec); allow != "" {
+			guards = []any{allow, reject}
+		}
 		existing, _ := merged["rules"].([]any)
-		merged["rules"] = append([]any{reject}, existing...)
+		merged["rules"] = append(guards, existing...)
 	}
 	// Same placement, same reason: clients never reach the reality portal's SOCKS
 	// inbound (ADR-0038), whatever the operator's rules say.
@@ -851,6 +858,23 @@ func renderRules(spec domain.MasterSpec) []any {
 	}
 	rules = append(rules, "MATCH,wg-best")
 	return rules
+}
+
+// gatewayResolverRule sends :53 on the client gateway DIRECT when VLESS clients
+// were handed that address as their resolver; "" otherwise. An AmneziaWG client's
+// query reaches blocky on the client interface, but a VLESS client's arrives here,
+// where the redirect guard rejects the gateway while mihomo runs on the host, and
+// where nothing else routes the client pool DIRECT unless direct_cidrs covers it.
+// Port 53 only: the redirect port on the same address must stay rejected.
+func gatewayResolverRule(spec domain.MasterSpec) string {
+	if spec.ClientVLESS == nil || !slices.Contains(spec.Compose.ClientDNS, spec.BindAddress) {
+		return ""
+	}
+	addr, err := netip.ParseAddr(spec.BindAddress)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("AND,((DST-PORT,53),(IP-CIDR,%s,no-resolve)),DIRECT", netip.PrefixFrom(addr, addr.BitLen()))
 }
 
 func splitEndpoint(endpoint string) (host string, port int, err error) {

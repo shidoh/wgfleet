@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -139,9 +140,9 @@ func (h *Handler) vlessCredentialDevices(ctx context.Context, masterID string) m
 // handleClientClash serves a ready-to-use Clash/mihomo (Clash Verge Rev) YAML
 // config for one client. It bundles what a macOS tun client needs that a bare
 // vless link cannot express: tun strict-route (so RFC1918 reaches the tunnel — the
-// macOS default bypasses it), and DNS pointed at the master's blocky over the
-// tunnel (so the operator's private-domain split resolves). Auth-gated (operator
-// download from the UI).
+// macOS default bypasses it), and DNS pointed at the resolvers the master's clients
+// are handed, over the tunnel (so the operator's private-domain split resolves).
+// Auth-gated (operator download from the UI).
 func (h *Handler) handleClientClash(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	name := r.PathValue("name")
@@ -177,7 +178,7 @@ func (h *Handler) handleClientClash(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	yaml := buildClashConfig(host, *cv, node.ClientVLESSPublicKey, node.MgmtAddr, found)
+	yaml := buildClashConfig(host, *cv, node.ClientVLESSPublicKey, spec.Master.Compose.ClientDNS, found)
 	// Carries the client's private key; a credential, cached like any other file
 	// without this.
 	w.Header().Set("Cache-Control", "no-store")
@@ -187,7 +188,7 @@ func (h *Handler) handleClientClash(w http.ResponseWriter, r *http.Request) {
 }
 
 // clashTemplate is the mihomo (Clash Verge Rev) client config: a vless+reality
-// proxy, a tun with strict-route, DNS via the master's blocky over the tunnel,
+// proxy, a tun with strict-route, DNS via the fleet's resolvers over the tunnel,
 // and MATCH → proxy (the master then routes geo/exits/internal).
 const clashTemplate = `# wgfleet client — %s
 mixed-port: 7890
@@ -228,8 +229,9 @@ rules:
 `
 
 // buildClashConfig renders a mihomo (Clash Verge Rev) client config for one
-// credential. blockyAddr empty ⇒ plain public DNS (no split).
-func buildClashConfig(host string, cv domain.ClientVLESSServerSpec, pubkey, blockyAddr string, c domain.VLESSClient) string {
+// credential. resolvers are the ones the .conf and the device profile name
+// (Compose.ClientDNS); none ⇒ plain public DNS (no split).
+func buildClashConfig(host string, cv domain.ClientVLESSServerSpec, pubkey string, resolvers []string, c domain.VLESSClient) string {
 	e := cv.EndpointFor(host, pubkey, c)
 	// fake-ip for Clash Verge Rev's sake (mihomo.ClientDNSMode): only then does it
 	// move the macOS system resolver off a LAN address the tun cannot catch.
@@ -239,21 +241,33 @@ func buildClashConfig(host string, cv domain.ClientVLESSServerSpec, pubkey, bloc
 		dns += fmt.Sprintf("    - %q\n", f)
 	}
 	nameservers := "  nameserver:\n    - 1.1.1.1\n    - 8.8.8.8\n"
-	if blockyAddr != "" {
-		// The master blocky dialed THROUGH the proxy: private-domain split
+	if len(resolvers) > 0 {
+		// The fleet resolvers dialed THROUGH the proxy: private-domain split
 		// resolves, and a name's real address is what the tunnel routes on.
 		//
-		// TCP :53, not DoT (:853): the resolver is the pool's own gateway (blocky,
-		// ADR-0024), and the master's client interface (wg0) only opens ClientDNSPort
-		// (UDP+TCP :53, internal/netfw render.go) — :853 is admitted solely on the
+		// TCP :53, not DoT (:853): the usual resolver is the pool's own gateway
+		// (blocky, ADR-0024), and the master's client interface (wg0) only opens
+		// ClientDNSPort (UDP+TCP :53, internal/netfw render.go) — :853 is admitted solely on the
 		// veth namespace mihomo runs in (NetnsHostIface). A DoT dial over the AWG leg
 		// would hit that :53-only allow and drop. The field capture that showed every
 		// client DNS flow on :853 was against a bare IP in the handed-out config; this
 		// is the one place that spells the scheme explicitly. Same function the mihomo
 		// device profile uses (mihomo.ClientNameserver), so this download and every
 		// per-device profile read one definition of "how a client names its resolver".
-		nameservers = fmt.Sprintf("  default-nameserver:\n    - 1.1.1.1\n    - 8.8.8.8\n  nameserver:\n    - %q\n",
-			mihomo.ClientNameserver(blockyAddr, "wgfleet"))
+		nameservers = "  default-nameserver:\n    - 1.1.1.1\n    - 8.8.8.8\n"
+		// An endpoint given by name is resolved outside the tunnel. Without this key
+		// mihomo asks the nameservers below, which are behind the proxy whose server
+		// it is resolving.
+		if _, err := netip.ParseAddr(e.Host); err != nil {
+			nameservers += "  proxy-server-nameserver:\n"
+			for _, r := range mihomo.ClientBootstrapResolvers {
+				nameservers += fmt.Sprintf("    - %q\n", r)
+			}
+		}
+		nameservers += "  nameserver:\n"
+		for _, r := range resolvers {
+			nameservers += fmt.Sprintf("    - %q\n", mihomo.ClientNameserver(r, "wgfleet"))
+		}
 	}
 	dns += nameservers
 	// One derivation (domain.ClientVLESSEndpoint) for this download, the vless://

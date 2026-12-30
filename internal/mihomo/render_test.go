@@ -1261,3 +1261,43 @@ func TestRedactConfigMasksVLESSCredentialsAndAPISecret(t *testing.T) {
 		}
 	}
 }
+
+// A VLESS client asks the master's own resolver THROUGH mihomo, so the guard that
+// keeps mihomo off its own redirect port must not take :53 on that address with
+// it. The resolver goes DIRECT rather than by the operator's rules, which need not
+// cover the client pool.
+func TestRenderConfigLetsVLESSClientsReachTheGatewayResolver(t *testing.T) {
+	const (
+		allow  = "AND,((DST-PORT,53),(IP-CIDR,10.80.0.1/32,no-resolve)),DIRECT"
+		reject = "IP-CIDR,10.80.0.1/32,REJECT,no-resolve"
+	)
+	rulesOf := func(in RenderInput) []any {
+		_, doc := renderDoc(t, in)
+		rules, _ := doc["rules"].([]any)
+		return rules
+	}
+	in := sampleInput()
+	in.Spec.ClientVLESS = &domain.ClientVLESSServerSpec{ListenPort: 49443}
+	in.Spec.Compose.ClientDNS = []string{"10.80.0.1"}
+	in.Spec.Custom.Overrides = map[string]any{"rules": []any{"MATCH,wg-best"}}
+
+	if r := rulesOf(in); len(r) != 3 || r[0] != allow || r[1] != reject {
+		t.Errorf("on the host: rules = %v, want the resolver ahead of the guard", r)
+	}
+	in.NetnsPeerAddr = "100.127.255.2"
+	if r := rulesOf(in); len(r) != 3 || r[0] != allow {
+		t.Errorf("in the namespace: rules = %v, want the resolver first", r)
+	}
+	in.NetnsPeerAddr = ""
+
+	// Clients handed another resolver, or no VLESS clients: the guard stays whole.
+	in.Spec.Compose.ClientDNS = []string{"10.20.0.21"}
+	if r := rulesOf(in); len(r) != 2 || r[0] != reject {
+		t.Errorf("resolver elsewhere: rules = %v", r)
+	}
+	in.Spec.Compose.ClientDNS = []string{"10.80.0.1"}
+	in.Spec.ClientVLESS = nil
+	if r := rulesOf(in); len(r) != 2 || r[0] != reject {
+		t.Errorf("no VLESS clients: rules = %v", r)
+	}
+}

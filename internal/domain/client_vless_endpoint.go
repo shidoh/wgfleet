@@ -2,6 +2,7 @@ package domain
 
 import (
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 )
@@ -28,7 +29,8 @@ type ClientVLESSEndpoint struct {
 	ShortID   string
 	// ServerName is the camouflage SNI; EmptySNI asks the client to send none. The
 	// spelling of "none" differs by format (an empty sni= in a link, the server's
-	// IP as servername in mihomo), so the intent is carried, not a spelling.
+	// IP as servername in mihomo), so the intent is carried, not a spelling. It
+	// takes effect only when Host is an IP literal (sendsNoSNI).
 	ServerName string
 	EmptySNI   bool
 	// Fingerprint is the uTLS fingerprint; "" = omit (operator chose "none").
@@ -58,10 +60,23 @@ func (c ClientVLESSServerSpec) EndpointFor(host, publicKey string, cl VLESSClien
 	}
 }
 
+// sendsNoSNI reports whether the client can be told to send no SNI. Both spellings
+// end in uTLS omitting the extension for an IP literal: mihomo is given the
+// server's address, and xray falls back to the address it dials when sni= is
+// empty. With a DNS name for a host that name would go out instead, and the
+// inbound refuses it, so such a client sends the camouflage SNI.
+func (e ClientVLESSEndpoint) sendsNoSNI() bool {
+	if !e.EmptySNI {
+		return false
+	}
+	_, err := netip.ParseAddr(e.Host)
+	return err == nil
+}
+
 // MihomoServerName is the servername a mihomo proxy sends: the camouflage SNI,
-// or — for empty SNI — the server's own IP, for which uTLS omits the extension.
+// or — for no SNI — the server's own IP, for which uTLS omits the extension.
 func (e ClientVLESSEndpoint) MihomoServerName() string {
-	if e.EmptySNI {
+	if e.sendsNoSNI() {
 		return e.Host
 	}
 	return e.ServerName
@@ -78,7 +93,7 @@ func (e ClientVLESSEndpoint) Link(label string) string {
 	}
 	q.Set("sid", e.ShortID)
 	// Empty-SNI (the client-leg default): send no SNI, the reported RU-TSPU bypass.
-	if e.EmptySNI {
+	if e.sendsNoSNI() {
 		q.Set("sni", "")
 	} else {
 		q.Set("sni", e.ServerName)
