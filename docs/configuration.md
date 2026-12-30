@@ -273,9 +273,9 @@ Passthrough surface: [§9 third-party configuration](#9-third-party-configuratio
 | `fleet.exits[].mgmt_addr` | string | — | ZeroTier/overlay address (admin, metrics, DNS bind) |
 | `fleet.exits[].public_ip` | string | = `ssh.host` | Public IP the master dials for the AmneziaWG endpoint. Set it explicitly whenever SSH and the tunnel should take different paths. Must be an IP literal |
 | `fleet.exits[].address_pool` | CIDR | — | Address pool for this exit's tunnel |
-| `fleet.exits[].egress` | string | — | Preferred egress: `warp` or `direct` |
+| `fleet.exits[].egress` | string | — | Preferred egress: `warp` or `direct`. With `warp`, client traffic leaves through WARP or not at all: while WARP is down it is dropped, unless `egress_fallback` lists `direct`. See [WARP is down](operations.md#warp-is-down) |
 | `fleet.exits[].drain` | bool | `false` | Keep the exit out of the load balancer by declaration. The tunnel stays up and the node keeps reconciling; the console shows *drained by config* and Undrain is refused — remove the line and restart the controller instead |
-| `fleet.exits[].egress_fallback` | []string | none | Ordered fallbacks for censorship-adaptive failover, e.g. `[direct]`. Empty disables failover. `direct` exposes the node's own IP |
+| `fleet.exits[].egress_fallback` | []string | none | Ordered fallbacks for censorship-adaptive failover, e.g. `[direct]`. Empty disables failover: an exit whose WARP is down then drops its clients' traffic until WARP is back. `direct` keeps them online and exposes the node's own IP, so it is used only when listed here |
 | `fleet.exits[].min_egress_throughput_kbytes` | int | fleet value | Per-exit throughput floor. `>0` custom, `0` inherit, negative disables the watchdog here |
 | `fleet.exits[].listen_port` | int | derived `20000`–`32000` | Legacy top-level AmneziaWG port. Prefer `fleet.exits[].transports.awg.listen_port` |
 
@@ -361,7 +361,7 @@ Checks and hand-out: [operations.md](operations.md).
 |---|---|---|---|
 | `fleet.exits[].lifeline.listen_port` | int | **required** | UDP port for the reserve interface. Must differ from the exit's own AmneziaWG port and from any `firewall.public_udp_ports` entry. Opened in the firewall automatically |
 | `fleet.exits[].lifeline.address_pool` | CIDR | **required** | Client address pool for the reserve interface. Must be at least as large as the master's `client_awg.address_pool` and must not overlap any other pool in the fleet |
-| `fleet.exits[].lifeline.egress` | string | `direct` | `direct` or `warp`. `warp` requires WARP to already be in this exit's egress chain (`egress` or `egress_fallback`) |
+| `fleet.exits[].lifeline.egress` | string | `direct` | `direct` or `warp`. `warp` requires WARP to already be in this exit's egress chain (`egress` or `egress_fallback`). While the exit runs on WARP, a `warp` lifeline is dropped with the other clients when WARP is down; a `direct` one is not affected |
 | `fleet.exits[].lifeline.dns` | []string | this exit's blocky | Resolvers in reserve configs. Unset + `dns_filter: true` ⇒ the interface gateway (blocky binds it). **Required** when `dns_filter` is off |
 | `fleet.exits[].lifeline.allowed_ips` | []string | `0.0.0.0/0` | What a reserve config routes into the tunnel. IPv4 only; IPv6 entries are dropped. Override only if you know you need a split list here — `wg-quick`/`awg-quick` installs its endpoint-exclusion rules **only** for a literal `0.0.0.0/0`, so a split list there routes the exit's own address into its own tunnel and adds one route per prefix to the main table, where any prefix the client already holds aborts the bring-up |
 | `fleet.exits[].lifeline.mtu` | int | derived | MTU override. Derived: link MTU minus one AmneziaWG layer; with `egress: warp` also capped by the WARP interface MTU |
@@ -488,8 +488,8 @@ Both files are validated at startup and the process refuses to run on a bad valu
 
 Not refused, only warned about (by `--check-config` and in the startup log): more
 than 80 direct rules per exit — `routing.direct_cidrs` of the master in slot 0, the
-management CIDRs and one per other master. An exit with WARP egress cannot apply its
-routing past that count.
+management CIDRs and one per other master. An exit with WARP egress applies the first
+80, sends client traffic to the rest through WARP and reports Error.
 
 `--check-config` validates a manifest without touching the fleet: it parses the file,
 prints its digest and the master/exit counts, then makes the checks a restart makes —

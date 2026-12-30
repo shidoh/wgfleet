@@ -31,6 +31,32 @@ func TestExitTeardownPlan(t *testing.T) {
 	}
 }
 
+// With the policy routing gone a client packet follows the main table, so nothing may
+// still be letting clients in by then.
+func TestExitTeardownStopsClientsBeforeUndoingTheirRouting(t *testing.T) {
+	paths := PathsUnder(t.TempDir())
+	actions, err := exitTeardownPlanner{paths: paths}.Plan(context.Background(), domain.NodeSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(cmd string) int {
+		for i, a := range actions {
+			if strings.HasPrefix(a.Display, cmd) {
+				return i
+			}
+		}
+		t.Fatalf("no %q in the teardown:\n%s", cmd, planDump(actions))
+		return -1
+	}
+	undone := at("ip route flush table 51820")
+	for _, cmd := range []string{"awg-quick down " + paths.WGConf, "awg-quick down " + paths.LifelineConf,
+		"docker compose -f " + paths.XrayCompose + " down"} {
+		if at(cmd) > undone {
+			t.Errorf("%q comes after the routing is undone", cmd)
+		}
+	}
+}
+
 func TestExitTeardownWipesFiles(t *testing.T) {
 	dir := t.TempDir()
 	paths := PathsUnder(dir)

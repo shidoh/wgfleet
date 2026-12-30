@@ -212,7 +212,7 @@ fleet:
 | Reserved node names | `clients` and `lifeline` |
 | `masters[].dns` | Rejected with two or more masters, and alongside `fleet.master_dns`. Move the block to `fleet.master_dns` |
 | Two masters with one WireGuard key | The master that registers the key second is refused at registration. With both keys already stored, the exits peer the earlier master in manifest order; the other gets no peer and no AmneziaWG tunnel. A master built from a copy of another's disk needs a new key |
-| Direct rules per exit | `direct_cidrs` of the master in slot 0 + management CIDRs + one per other master. Over 80: a warning from `--check-config` and at startup; an exit with WARP egress cannot apply its routing |
+| Direct rules per exit | `direct_cidrs` of the master in slot 0 + management CIDRs + one per other master. Over 80: a warning from `--check-config` and at startup; an exit with WARP egress applies the first 80, sends client traffic to the rest through WARP and reports Error |
 | `transports.awg.exit_initiated` | Needs a public IPv4 on every master |
 | `transports.awg.master_port` | Applies to the master in slot 0 |
 | `transports.reality.exit_initiated` | Needs a public IPv4 on every master. A master on an older agent gets no REALITY tunnel to that exit |

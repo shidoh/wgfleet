@@ -2,6 +2,10 @@ package health
 
 import "github.com/shidoh/wgfleet/internal/domain"
 
+// CheckWARPEgress names the self-check that asks whether egress leaves via WARP; the
+// egress classifier reads its result.
+const CheckWARPEgress = "warp-egress"
+
 // ExitProbes are the injectable probes for an exit node's self-checks. Tests
 // supply stubs; production wires the real exec/http probes (probes.go).
 type ExitProbes struct {
@@ -67,7 +71,7 @@ func ExitChecks(spec domain.NodeSpec, p ExitProbes) []Check {
 		checks = append(checks, Check{Name: "wg-handshake", Probe: p.HandshakeFresh})
 	}
 	if spec.Egress == domain.EgressWARP && p.WARPEgress != nil {
-		checks = append(checks, Check{Name: "warp-egress", Probe: p.WARPEgress})
+		checks = append(checks, Check{Name: CheckWARPEgress, Probe: p.WARPEgress})
 	}
 	// Only check DNS once the resolver has a listen address. The dnsPlanner defers
 	// (NoChangeAction) until the controller knows the node's mgmt addr; without

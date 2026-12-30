@@ -23,7 +23,10 @@ type exitTeardownPlanner struct{ paths Paths }
 func (exitTeardownPlanner) Component() string { return "exit teardown" }
 
 func (p exitTeardownPlanner) Plan(_ context.Context, _ domain.NodeSpec) ([]reconcile.Action, error) {
+	// Everything that lets clients in goes first: once the routing below is undone, what
+	// they send would leave by the uplink.
 	actions := []reconcile.Action{
+		reconcile.BestEffortExecAction("stop reality inbound", "docker", "compose", "-f", p.paths.XrayCompose, "down"),
 		reconcile.BestEffortExecAction("bring AmneziaWG interface down", "awg-quick", "down", p.paths.WGConf),
 		reconcile.BestEffortExecAction("bring the lifeline interface down", "awg-quick", "down", p.paths.LifelineConf),
 		reconcile.BestEffortExecAction("bring WARP interface down", "wg-quick", "down", p.paths.WGCF),
@@ -35,7 +38,6 @@ func (p exitTeardownPlanner) Plan(_ context.Context, _ domain.NodeSpec) ([]recon
 	actions = append(actions,
 		reconcile.BestEffortExecAction("remove nftables table", "nft", "delete", "table", "inet", "wgfleet"),
 		reconcile.BestEffortExecAction("stop DNS filter", "docker", "compose", "-f", p.paths.DNSCompose, "down"),
-		reconcile.BestEffortExecAction("stop reality inbound", "docker", "compose", "-f", p.paths.XrayCompose, "down"),
 	)
 
 	// Wipe the rendered config and key material once the services are down. On

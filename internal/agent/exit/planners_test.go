@@ -18,7 +18,6 @@ import (
 	"github.com/shidoh/wgfleet/internal/dnsfilter"
 	"github.com/shidoh/wgfleet/internal/domain"
 	"github.com/shidoh/wgfleet/internal/egress"
-	"github.com/shidoh/wgfleet/internal/routing"
 	"github.com/shidoh/wgfleet/internal/wg"
 	"github.com/shidoh/wgfleet/internal/xray"
 )
@@ -399,10 +398,9 @@ func TestRoutingIdempotentAfterApply(t *testing.T) {
 
 	// Second plan, unchanged intent: no routing command re-runs. In particular
 	// `conntrack -D` must NOT reappear — conntrack is flushed on change, not per pass.
-	// Stub the kernel probe as healthy so this isolates the state-file gate from
+	// Stub the kernel as healthy so this isolates the state-file gate from
 	// live-kernel drift repair (which has its own test).
-	healthy := func(domain.RoutingSpec) bool { return true }
-	actions, err := routingPlanner{statePath: paths.RoutingState, applied: healthy}.Plan(context.Background(), spec)
+	actions, err := routingPlanner{statePath: paths.RoutingState, kernel: kernelHolding(t, spec)}.Plan(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,17 +480,17 @@ func TestRoutingRepairsLiveKernelDrift(t *testing.T) {
 	spec, _ := exitSpec(t) // WARP egress + routing intent
 
 	// Record the intent so the state-file gate sees no change on later plans.
-	rec := func(applied func(domain.RoutingSpec) bool) routingPlanner {
-		return routingPlanner{statePath: paths.RoutingState, applied: applied}
+	rec := func(kernel func(context.Context) (kernelRouting, error)) routingPlanner {
+		return routingPlanner{statePath: paths.RoutingState, kernel: kernel}
 	}
-	eng := reconcile.NewEngine(nil, rec(func(domain.RoutingSpec) bool { return true }))
+	eng := reconcile.NewEngine(nil, rec(emptyKernel))
 	_, _ = eng.Reconcile(context.Background(), spec, reconcile.ModeApply)
 	if _, err := os.Stat(paths.RoutingState); err != nil {
 		t.Fatalf("routing state file should be written on first apply: %v", err)
 	}
 
 	// Healthy kernel + unchanged intent ⇒ steady no-change.
-	actions, err := rec(func(domain.RoutingSpec) bool { return true }).Plan(context.Background(), spec)
+	actions, err := rec(kernelHolding(t, spec)).Plan(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +503,7 @@ func TestRoutingRepairsLiveKernelDrift(t *testing.T) {
 	// Kernel drifted (rules flushed/edited by hand) while the intent and its state
 	// file are unchanged ⇒ re-apply the full idempotent set, conntrack flush and
 	// egress rule included.
-	actions, err = rec(func(domain.RoutingSpec) bool { return false }).Plan(context.Background(), spec)
+	actions, err = rec(emptyKernel).Plan(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,6 +815,30 @@ func planDump(actions []reconcile.Action) string {
 	return b.String()
 }
 
+// kernelHolding is a kernel that holds everything the exit's routing intent asks for,
+// plus some more `ip rule list` lines.
+func kernelHolding(t *testing.T, spec domain.NodeSpec, more ...string) func(context.Context) (kernelRouting, error) {
+	t.Helper()
+	k := kernelRouting{
+		rules: strings.Join(append([]string{
+			"0:\tfrom all lookup local",
+			"100:\tfrom all to " + spec.Routing.MasterIP + " lookup main",
+			"200:\tfrom all fwmark 0x1 lookup main",
+			"300:\tfrom " + spec.WGServer.AddressPool + " lookup 51820",
+			"32766:\tfrom all lookup main",
+		}, more...), "\n"),
+		routes: "default dev wgcf scope link \nblackhole default metric 1000 \n",
+	}
+	for i, cidr := range spec.Routing.DirectCIDRs {
+		k.rules += fmt.Sprintf("\n%d:\tfrom all to %s lookup main", 110+i, cidr)
+	}
+	return func(context.Context) (kernelRouting, error) { return k, nil }
+}
+
+func emptyKernel(context.Context) (kernelRouting, error) {
+	return kernelRouting{rules: "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n"}, nil
+}
+
 // applyRoutingOnce records the routing intent in a fresh state file, as the first
 // pass of TestRoutingIdempotentAfterApply does, and returns the spec and planner.
 func applyRoutingOnce(t *testing.T) (domain.NodeSpec, routingPlanner) {
@@ -964,10 +986,7 @@ func TestLosingTheMasterAddressDeletesItsRule(t *testing.T) {
 // ours the intent does not name is drift, and is repaired on any later pass.
 func TestRoutingRemovesAStrayRuleOnALaterPass(t *testing.T) {
 	spec, pl := applyRoutingOnce(t)
-	pl.applied = func(domain.RoutingSpec) bool { return true }
-	pl.stray = func(domain.RoutingSpec) []routing.StrayRule {
-		return []routing.StrayRule{{Pref: 114, To: "203.0.113.2"}}
-	}
+	pl.kernel = kernelHolding(t, spec, "114:\tfrom all to 203.0.113.2 lookup main")
 	actions, err := pl.Plan(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
@@ -982,7 +1001,7 @@ func TestRoutingRemovesAStrayRuleOnALaterPass(t *testing.T) {
 		t.Errorf("a stray rule re-applied the whole routing: %q", displays(actions))
 	}
 
-	pl.stray = func(domain.RoutingSpec) []routing.StrayRule { return nil }
+	pl.kernel = kernelHolding(t, spec)
 	actions, err = pl.Plan(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)

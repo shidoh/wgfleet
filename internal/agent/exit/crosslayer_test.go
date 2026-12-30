@@ -97,14 +97,14 @@ func TestASecondMasterReachesARunningExitInPlace(t *testing.T) {
 		dump:      func(string) ([]wg.DumpPeer, bool) { return liveOf(one.Peers...), true },
 		endpoints: func(string) (map[string]string, bool) { return nil, true }}
 	writeCurrentConfig(t, wgp, one)
-	rp := routingPlanner{statePath: paths.RoutingState, applied: func(domain.RoutingSpec) bool { return true }}
+	rp := routingPlanner{statePath: paths.RoutingState, kernel: kernelHolding(t, one)}
 	intent := one.Routing
 	intent.ClientCIDR = one.WGServer.AddressPool
 	steps, err := routing.Render(intent)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(paths.RoutingState, []byte(routing.Script(steps)), 0o644); err != nil {
+	if err := os.WriteFile(paths.RoutingState, []byte(routing.Script(routing.PolicySteps(steps))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for name, pl := range map[string]reconcile.Planner{"interface": wgp, "routing": rp} {
