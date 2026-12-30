@@ -215,11 +215,17 @@ func FindByID(ctx context.Context, src Source, masters []string, clientID string
 // It also has to agree with the operator page's own readiness check, which uses
 // the same two sources — a third fallback here meant the page said "no endpoint"
 // while the download quietly produced one.
+//
+// The registered address may be the node's own report, so it counts only when it
+// is an address or a name.
 func EndpointHost(node domain.Node, spec domain.NodeSpec) string {
 	if spec.Master != nil && spec.Master.Compose.PublicIP != "" {
 		return spec.Master.Compose.PublicIP
 	}
-	return node.PublicIP
+	if domain.ValidHost(node.PublicIP) {
+		return node.PublicIP
+	}
+	return ""
 }
 
 // ConfigFileName is the filename a downloaded config is offered under.

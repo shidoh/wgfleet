@@ -537,3 +537,19 @@ func TestLifelineCarriesNobodyWithoutABaseMaster(t *testing.T) {
 		t.Errorf("LifelineCarries = %v, %v; want false", ok, err)
 	}
 }
+
+// The node row is the endpoint of last resort, and part of it is what the node
+// said about itself.
+func TestEndpointHostTakesOnlyAHostFromTheNodeRow(t *testing.T) {
+	for stored, want := range map[string]string{
+		"203.0.113.1":                          "203.0.113.1",
+		"2001:db8::1":                          "2001:db8::1",
+		"master-1.example.net":                 "master-1.example.net",
+		"203.0.113.1\nPostUp = touch /tmp/x":   "",
+		"2001:db8::1%x\nPostUp = touch /tmp/x": "",
+	} {
+		if got := EndpointHost(domain.Node{PublicIP: stored}, managedSpec()); got != want {
+			t.Errorf("EndpointHost(stored %q) = %q, want %q", stored, got, want)
+		}
+	}
+}

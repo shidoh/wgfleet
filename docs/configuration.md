@@ -270,7 +270,7 @@ Passthrough surface: [§9 third-party configuration](#9-third-party-configuratio
 |---|---|---|---|
 | `fleet.exits[].name` | string | **required** | Stable node name; also seeds derived ports |
 | `fleet.exits[].region` | string | — | Free-form label: `de`, `nl`, `fi` |
-| `fleet.exits[].mgmt_addr` | string | — | ZeroTier/overlay address (admin, metrics, DNS bind) |
+| `fleet.exits[].mgmt_addr` | string | — | ZeroTier/overlay address (admin, metrics, DNS bind). When set, the exit's resolver binds it and clients are given it, whatever address the node reports; empty ⇒ the reported one, if it is an IP address |
 | `fleet.exits[].public_ip` | string | = `ssh.host` | Public IP the master dials for the AmneziaWG endpoint. Set it explicitly whenever SSH and the tunnel should take different paths. Must be an IP literal |
 | `fleet.exits[].address_pool` | CIDR | — | Address pool for this exit's tunnel |
 | `fleet.exits[].egress` | string | — | Preferred egress: `warp` or `direct` |

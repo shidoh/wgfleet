@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+
+	"github.com/shidoh/wgfleet/internal/domain"
 )
 
 // CamouflageConfig is a node's own-domain camouflage (ADR-0039): the agent runs a
@@ -160,8 +162,8 @@ func validateCamouflageDomain(d string) error {
 func CamouflagePublicIP(candidates ...string) string {
 	cgnat := netip.MustParsePrefix("100.64.0.0/10")
 	for _, c := range candidates {
-		a, err := netip.ParseAddr(c)
-		if err != nil {
+		a, ok := domain.ParseBareIP(c)
+		if !ok {
 			continue
 		}
 		a = a.Unmap()
