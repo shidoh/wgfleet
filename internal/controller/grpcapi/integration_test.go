@@ -2,6 +2,7 @@ package grpcapi_test
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log/slog"
@@ -31,6 +32,7 @@ type harness struct {
 	svc      *grpcapi.Service
 	server   *grpc.Server
 	addr     string
+	tls      *tls.Config
 	discardL *slog.Logger
 }
 
@@ -57,18 +59,22 @@ func newHarness(t *testing.T, fleet config.FleetSection) *harness {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	broker := keybroker.New(st, fleet, log)
-	svc := grpcapi.NewService(st, broker, log)
-	srv := grpcapi.NewServer(serverTLS, svc)
+	h := &harness{ca: ca, store: st, tls: serverTLS, discardL: log}
+	h.serve(t, grpcapi.NewService(st, keybroker.New(st, fleet, log), log))
+	return h
+}
 
+// serve puts svc on a fresh loopback listener and points the harness at it.
+func (h *harness) serve(t *testing.T, svc *grpcapi.Service) {
+	t.Helper()
+	srv := grpcapi.NewServer(h.tls, svc)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(srv.GracefulStop)
-
-	return &harness{ca: ca, store: st, svc: svc, server: srv, addr: ln.Addr().String(), discardL: log}
+	h.svc, h.server, h.addr = svc, srv, ln.Addr().String()
 }
 
 // agentFor issues a node cert (CN=nodeID) and dials the server as that node.

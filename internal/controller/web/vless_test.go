@@ -83,7 +83,7 @@ func TestValidClientName(t *testing.T) {
 func TestBuildClashConfig(t *testing.T) {
 	cv := domain.ClientVLESSServerSpec{ListenPort: 47252, ServerName: "www.python.org", XHTTPMode: "packet-up"}
 	c := domain.VLESSClient{Name: "alice", UUID: "u-1", ShortID: "0badc0de"}
-	out := buildClashConfig("203.0.113.1", cv, "PBK", "172.29.3.10", c)
+	out := buildClashConfig("203.0.113.1", cv, "PBK", []string{"172.29.3.10"}, c)
 	for _, want := range []string{
 		"strict-route: true", "type: vless", `server: "203.0.113.1"`, "port: 47252",
 		`uuid: "u-1"`, `public-key: "PBK"`, `short-id: "0badc0de"`, `servername: "www.python.org"`,
@@ -95,10 +95,10 @@ func TestBuildClashConfig(t *testing.T) {
 			t.Errorf("clash config missing %q\n---\n%s", want, out)
 		}
 	}
-	// No blocky ⇒ public DNS, still fake-ip: the OS resolver's leak is the same.
-	out2 := buildClashConfig("h", cv, "PBK", "", c)
+	// No resolver ⇒ public DNS, still fake-ip: the OS resolver's leak is the same.
+	out2 := buildClashConfig("h", cv, "PBK", nil, c)
 	if strings.Contains(out2, "#wgfleet") || !strings.Contains(out2, "enhanced-mode: fake-ip") {
-		t.Errorf("empty blockyAddr should yield public DNS under fake-ip:\n%s", out2)
+		t.Errorf("no resolver should yield public DNS under fake-ip:\n%s", out2)
 	}
 }
 
@@ -110,7 +110,7 @@ func TestBuildClashConfigVision(t *testing.T) {
 		ListenPort: 47252, ServerName: "www.python.org", Mode: domain.RealityModeVision,
 	}
 	c := domain.VLESSClient{Name: "bob", UUID: "u-2", ShortID: "0badc0de"}
-	out := buildClashConfig("203.0.113.1", cv, "PBK", "", c)
+	out := buildClashConfig("203.0.113.1", cv, "PBK", nil, c)
 	for _, want := range []string{"network: tcp", "flow: xtls-rprx-vision"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("vision clash config missing %q\n---\n%s", want, out)
@@ -132,7 +132,7 @@ func TestBuildClashConfigEmptySNI(t *testing.T) {
 		ListenPort: 47252, ServerName: "www.python.org", AllowEmptySNI: true, XHTTPMode: "packet-up",
 	}
 	c := domain.VLESSClient{Name: "alice", UUID: "u-1", ShortID: "0badc0de"}
-	out := buildClashConfig("203.0.113.1", cv, "PBK", "", c)
+	out := buildClashConfig("203.0.113.1", cv, "PBK", nil, c)
 	if !strings.Contains(out, `servername: "203.0.113.1"`) {
 		t.Errorf("empty-sni must set servername to the server IP\n---\n%s", out)
 	}
@@ -148,7 +148,7 @@ func TestBuildClashConfigFingerprint(t *testing.T) {
 	c := domain.VLESSClient{Name: "a", UUID: "u", ShortID: "0badc0de"}
 
 	def := domain.ClientVLESSServerSpec{ListenPort: 47252, ServerName: "s", XHTTPMode: "packet-up"}
-	out := buildClashConfig("h", def, "PBK", "", c)
+	out := buildClashConfig("h", def, "PBK", nil, c)
 	// chrome: the only built-in profile that carries X25519MLKEM768, which REALITY
 	// ≥ 26.9.8 requires; firefox-120 is refused there.
 	if !strings.Contains(out, "client-fingerprint: chrome") {
@@ -157,7 +157,7 @@ func TestBuildClashConfigFingerprint(t *testing.T) {
 
 	explicit := def
 	explicit.Fingerprint = "safari"
-	if out := buildClashConfig("h", explicit, "PBK", "", c); !strings.Contains(out, "client-fingerprint: safari") {
+	if out := buildClashConfig("h", explicit, "PBK", nil, c); !strings.Contains(out, "client-fingerprint: safari") {
 		t.Errorf("explicit fingerprint must be honoured\n---\n%s", out)
 	}
 
@@ -168,7 +168,7 @@ func TestBuildClashConfigFingerprint(t *testing.T) {
 func TestBuildClashConfigOffersMLKEM(t *testing.T) {
 	c := domain.VLESSClient{Name: "a", UUID: "u", ShortID: "0badc0de"}
 	spec := domain.ClientVLESSServerSpec{ListenPort: 47252, ServerName: "s", XHTTPMode: "packet-up"}
-	if out := buildClashConfig("h", spec, "PBK", "", c); !strings.Contains(out, "support-x25519mlkem768: true") {
+	if out := buildClashConfig("h", spec, "PBK", nil, c); !strings.Contains(out, "support-x25519mlkem768: true") {
 		t.Errorf("reality-opts must carry support-x25519mlkem768: true\n---\n%s", out)
 	}
 }
@@ -179,7 +179,7 @@ func TestBuildClashConfigMux(t *testing.T) {
 	c := domain.VLESSClient{Name: "a", UUID: "u", ShortID: "0badc0de"}
 
 	on := domain.ClientVLESSServerSpec{ListenPort: 47252, ServerName: "s", XHTTPMode: "packet-up", Mux: true}
-	out := buildClashConfig("h", on, "PBK", "", c)
+	out := buildClashConfig("h", on, "PBK", nil, c)
 	for _, want := range []string{"reuse-settings", "max-concurrency", "h-max-request-times", "h-max-reusable-secs"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("mux-on clash config missing %q\n---\n%s", want, out)
@@ -188,12 +188,12 @@ func TestBuildClashConfigMux(t *testing.T) {
 
 	off := on
 	off.Mux = false
-	if out := buildClashConfig("h", off, "PBK", "", c); strings.Contains(out, "reuse-settings") {
+	if out := buildClashConfig("h", off, "PBK", nil, c); strings.Contains(out, "reuse-settings") {
 		t.Errorf("mux-off must omit reuse-settings\n---\n%s", out)
 	}
 
 	vision := domain.ClientVLESSServerSpec{ListenPort: 47252, ServerName: "s", Mode: domain.RealityModeVision, Mux: true}
-	if out := buildClashConfig("h", vision, "PBK", "", c); strings.Contains(out, "reuse-settings") {
+	if out := buildClashConfig("h", vision, "PBK", nil, c); strings.Contains(out, "reuse-settings") {
 		t.Errorf("vision mode must ignore mux (no XHTTP layer)\n---\n%s", out)
 	}
 }
