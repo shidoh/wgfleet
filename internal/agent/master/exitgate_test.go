@@ -101,6 +101,39 @@ func TestExitGateLeavesTheRotationAlone(t *testing.T) {
 	}
 }
 
+// A download that fills the master's link makes every exit fail its first probe, and the
+// one that is asked again answers. That exit works, but it is no witness against the
+// others: they were asked while the link was full, it was asked a moment later.
+func TestAFullUplinkTakesNoExitOut(t *testing.T) {
+	for _, n := range []int{2, 3, 5} {
+		t.Run(fmt.Sprintf("%d exits", n), func(t *testing.T) {
+			r := newGateRig(t, n, 0)
+			r.m.lossy = true
+			for pass := 1; pass <= 40; pass++ {
+				r.pass()
+				r.wantOut(fmt.Sprintf("after %d passes over a full uplink", pass))
+			}
+			if _, noWitness := r.in.Tier.ExitGateHealth(); !noWitness {
+				t.Error("exits fail with nobody to compare them with, and nothing says so")
+			}
+		})
+	}
+}
+
+// The same with a blocked exit already out: the exit left in rotation answers when it is
+// asked again, so clients stay on it rather than go back to the blocked one.
+func TestAFullUplinkDoesNotBringABlockedExitBack(t *testing.T) {
+	r := newGateRig(t, 2, 0)
+	r.reach(1, "exit-de-2")
+	r.passes(3)
+	r.wantOut("after three bad passes", "exit-de-2")
+	r.m.lossy = true
+	for pass := 1; pass <= 40; pass++ {
+		r.pass()
+		r.wantOut(fmt.Sprintf("after %d passes over a full uplink", pass), "exit-de-2")
+	}
+}
+
 // A pass that could not ask is neither good nor bad: the count goes on after it.
 func TestBlindPassesFreezeTheCount(t *testing.T) {
 	r := newGateRig(t, 3, 0)

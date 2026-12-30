@@ -35,6 +35,8 @@ type fakeMihomo struct {
 	mu  sync.Mutex
 
 	reach  map[string]int // destinations each exit reaches, out of 4
+	lossy  bool           // the first probe of every exit in a pass reaches one at most
+	asked  map[string]int // destinations asked of each exit this pass
 	groups map[string]fakeGroup
 	cache  map[string]string // cache.db: what each selector was last set to
 	down   atomic.Bool       // the API does not answer
@@ -51,7 +53,7 @@ type fakeGroup struct {
 }
 
 func newFakeMihomo(t *testing.T) *fakeMihomo {
-	m := &fakeMihomo{t: t, reach: map[string]int{}, groups: map[string]fakeGroup{}, cache: map[string]string{}}
+	m := &fakeMihomo{t: t, reach: map[string]int{}, asked: map[string]int{}, groups: map[string]fakeGroup{}, cache: map[string]string{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /proxies", m.list)
 	mux.HandleFunc("GET /proxies/{name}/delay", m.delay)
@@ -119,8 +121,14 @@ func (m *fakeMihomo) list(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (m *fakeMihomo) delay(w http.ResponseWriter, r *http.Request) {
+	exit := r.PathValue("name")
+	reach := m.reach[exit]
+	if m.lossy && m.asked[exit] < len(mihomo.DefaultProbeURLs) {
+		reach = min(reach, 1)
+	}
+	m.asked[exit]++
 	i := slices.Index(mihomo.DefaultProbeURLs, r.URL.Query().Get("url"))
-	if i < 0 || i >= m.reach[r.PathValue("name")] {
+	if i < 0 || i >= reach {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -201,6 +209,7 @@ func (r *gateRig) restartAgent() {
 // pass runs one reconcile pass. An exit selection that cannot be set must not fail it.
 func (r *gateRig) pass() reconcile.Report {
 	r.t.Helper()
+	clear(r.m.asked)
 	var planners []reconcile.Planner
 	for _, p := range Planners(r.in) {
 		switch p := p.(type) {

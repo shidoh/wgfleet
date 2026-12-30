@@ -40,7 +40,7 @@ exit 0
 func NewHost(t *testing.T, config string) *Host {
 	t.Helper()
 	h := &Host{dir: t.TempDir(), config: config}
-	for _, name := range []string{"docker", "awg-quick"} {
+	for _, name := range []string{"docker", "awg-quick", "wg-quick"} {
 		if err := os.WriteFile(filepath.Join(h.dir, name), []byte(fakeCommand), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -171,7 +171,8 @@ func (c ServiceCase) reportsClean(err error) bool {
 }
 
 // RunServiceCases checks, for every case, that a config the service never loaded is
-// retried and reported until it is, and that a missing receipt restarts nothing.
+// retried and reported until it is, and that neither a missing receipt nor one from
+// before a rollback restarts anything.
 func RunServiceCases(t *testing.T, cases map[string]func(t *testing.T) ServiceCase) {
 	for name, build := range cases {
 		// The config on disk is current and the service is up; only the receipt says
@@ -216,6 +217,27 @@ func RunServiceCases(t *testing.T, cases map[string]func(t *testing.T) ServiceCa
 			}
 			calls := c.Host.Calls()
 			c.Converge(t, c.Before)
+			if got := c.Host.Calls(); got != calls {
+				t.Errorf("a healthy service was touched: %s", strings.TrimPrefix(got, calls))
+			}
+		})
+
+		// The agent was rolled back to a build without receipts, which loaded another
+		// config, and is installed again: the receipt is about a config nobody runs.
+		t.Run(name+"/a receipt from before a rollback", func(t *testing.T) {
+			c := build(t)
+			c.Converge(t, c.Before)
+			receipt := c.Host.config + ".applied"
+			old, err := os.ReadFile(receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Converge(t, c.After)
+			if err := os.WriteFile(receipt, old, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			calls := c.Host.Calls()
+			c.Converge(t, c.After)
 			if got := c.Host.Calls(); got != calls {
 				t.Errorf("a healthy service was touched: %s", strings.TrimPrefix(got, calls))
 			}

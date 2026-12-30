@@ -349,6 +349,64 @@ func TestTheFloorCoversALifelineRoutedToWARPOnly(t *testing.T) {
 	}
 }
 
+// Traffic stops being WARP's, and the pass that says so fails to delete its rule. With
+// the floor that rule is no longer harmless: once WARP is down it drops what the
+// operator has just sent direct.
+func TestALeftoverEgressRuleIsRemovedByALaterPass(t *testing.T) {
+	const reserve = "10.98.77.7"
+	for name, tc := range map[string]struct {
+		pref   string
+		change func(*domain.NodeSpec)
+		path   func(*routingtest.Host) string
+	}{
+		"the lifeline moves to direct": {"305",
+			func(s *domain.NodeSpec) {
+				lifeline := *s.Lifeline
+				lifeline.Egress = domain.EgressDirect
+				s.Lifeline = &lifeline
+			},
+			func(h *routingtest.Host) string { return h.ClientPath(reserve, routingtest.Internet) }},
+		"REALITY is removed": {"310",
+			func(s *domain.NodeSpec) { s.EnabledTransports = []domain.MasterTransport{domain.TransportAWG} },
+			func(h *routingtest.Host) string { return h.MarkedPath(xray.EgressMark, routingtest.Internet) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n, spec := newEgressNode(t)
+			spec.Lifeline = &domain.LifelineSpec{Egress: domain.EgressWARP}
+			spec.Lifeline.AddressPool = "10.98.77.0/24"
+			n.converge(spec)
+
+			tc.change(&spec)
+			del := "ip rule del pref " + tc.pref
+			n.host.Break(del)
+			_, _ = n.pass(spec)
+			n.host.Repair(del)
+			if got := tc.path(n.host); got != "wgcf" {
+				t.Fatalf("the rule was meant to be left behind, and its traffic goes to %q", got)
+			}
+
+			if _, err := n.pass(spec); err != nil {
+				t.Fatal(err)
+			}
+			n.host.Run("wg-quick", "down", "wgcf.conf")
+			if got := tc.path(n.host); got != routingtest.Uplink {
+				t.Errorf("with WARP down, traffic that is direct now goes to %q; commands:\n%s", got, n.host.Calls())
+			}
+			if got := n.host.ClientPath(testClient, routingtest.Internet); got != routingtest.Dropped {
+				t.Errorf("a client that is still WARP's goes to %q", got)
+			}
+
+			n.host.Run("wg-quick", "up", "wgcf.conf")
+			if _, err := n.pass(spec); err != nil {
+				t.Fatal(err)
+			}
+			if report, err := n.pass(spec); err != nil || len(report.ChangedComponents()) != 0 {
+				t.Errorf("a converged exit still plans work (err %v):\n%s", err, report)
+			}
+		})
+	}
+}
+
 // More direct CIDRs than there are priorities for is warned about, not refused, so the
 // exit gets them. It is an error in the routing intent: neither a reason to let clients
 // out of the uplink, nor WARP's fault.

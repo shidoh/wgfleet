@@ -48,8 +48,8 @@ func TestConfigReceiptHoldsAHashAndNeverTheConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("loaded", true)
-	if NewConfigReceipt(file, []byte("secret: other\n")).Applied() {
-		t.Error("a receipt for one config passed for another")
+	if !NewConfigReceipt(file, []byte("secret: other\n")).Applied() {
+		t.Error("a receipt for another config, with nothing pending, passed for a config that is not loaded")
 	}
 }
 

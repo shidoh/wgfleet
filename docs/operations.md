@@ -713,7 +713,7 @@ A master with two or more exits in the tier that carries traffic probes each of 
 | Step | Rule |
 |---|---|
 | Out | Three failed passes in a row. Ten if more than half of the tier would then be out (tiers of three and more). |
-| A pass counts only if | another exit reached at least three destinations in it. Otherwise the fault may be the master's uplink, and nothing changes. |
+| A pass counts only if | another exit reached at least three destinations in it, on its first probe and not on the re-ask. Otherwise the fault may be the master's uplink, and nothing changes. |
 | Never | the last exit in rotation that works. When every exit fails none is taken out, and only the tier switch below can help. |
 | Clients | New connections go to one or two other exits, from another address. Open connections stay on the failing exit until they close. |
 | Back | After a hold of 10 minutes, doubled for every exclusion of this exit in the last 6 hours (60 at most), and four good passes in a row. At once if no exit in rotation has worked for two passes. |
@@ -816,9 +816,17 @@ An exit with `egress: warp` sends client traffic through WARP or not at all. Whi
 | `egress` / `egress_fallback` | WARP does not work |
 |---|---|
 | `warp` / none | Clients of this exit have no internet until WARP is back. Masters move them to another exit when their probe through this one fails. |
-| `warp` / `[direct]` | The same for three passes (30 s each), then the exit moves to `direct` and clients leave with the node's own IP. It returns after two passes in a row in which WARP works. |
+| `warp` / `[direct]` | The same for at least three passes (30 s each; see below for when it takes longer), then the exit moves to `direct` and clients leave with the node's own IP. It returns after two passes in a row in which WARP works. |
 
 "Does not work" is a failed `warp-egress` check, or a failed component: `warp egress (wgcf)` (registration, `wg-quick up`) or `warp route (wgcf)`. A failure of any other component neither starts a failover nor holds one back.
+
+What moves the exit to its fallback:
+
+| What fails, three passes in a row | The exit moves |
+|---|---|
+| A component of the two above | On the third pass. |
+| The `warp-egress` check, and `wgcf` has no handshake younger than 3 minutes | On the third pass, or when the last handshake turns 3 minutes old, whichever is later: up to about 3 minutes after the path to WARP is blocked. |
+| The `warp-egress` check, while `wgcf` still handshakes | Not for this reason. The tunnel is up and the fault is behind it: `egress-reachability` says `degraded`, and clients of this exit have no internet unless a master moves them to another one. |
 
 What is never dropped: the node's own traffic (SSH, DNS, the WARP handshake, the controller link), traffic to the masters, direct CIDRs, and a lifeline with `egress: direct`.
 
@@ -835,7 +843,7 @@ ip route show table 51820     # WARP up:   default dev wgcf + blackhole default 
                               # on direct: neither the rules above nor the blackhole
 ```
 
-The agent compares both with the kernel on every pass and puts back what is missing.
+The agent compares both with the kernel on every pass, puts back what is missing and removes a rule into table 51820 at 300, 305 or 310 that the configuration no longer asks for.
 
 ### WARP endpoint fallback
 

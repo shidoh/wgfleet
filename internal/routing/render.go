@@ -8,6 +8,7 @@ package routing
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,6 +54,9 @@ const (
 	prefLifeline      = 305 // send lifeline client traffic (from LifelineCIDR) to the egress table
 	prefRealityEgress = 310 // send reality-marked host traffic to the egress table (ADR-0025)
 )
+
+// egressPrefs are the priorities of the rules that lead to the egress table.
+var egressPrefs = []int{prefEgress, prefLifeline, prefRealityEgress}
 
 // MaxDirectCIDRs caps the number of direct-CIDR rules. Each consumes priority
 // prefDirect0+i, so without a cap a large list would walk into prefFwmark (200)
@@ -468,12 +472,14 @@ func ManagedPrefs(spec domain.RoutingSpec) []int {
 // StrayRule is an ip rule of ours that the routing intent no longer asks for.
 type StrayRule struct {
 	Pref int
-	To   string // the destination the rule kept on the main table
+	To   string // the destination the rule kept on the main table; empty for an egress rule
 }
 
 // StrayRules lists the rules in `ip rule list` output that look like ours — the
 // master rule or a direct-CIDR rule, `from all to <dst> lookup main` at one of
-// those priorities — and that spec does not ask for. RulePrefsDropped deletes
+// those priorities, or a rule into the egress table at one of its own — and that spec
+// does not ask for. An egress rule left behind drops its traffic whenever WARP is
+// down, although the operator has sent it direct. RulePrefsDropped deletes
 // such a rule on the pass the intent changes; this finds one that pass left
 // behind (it failed half-way, or an agent that did not delete made the change),
 // which KernelReflects cannot see: it only checks that what the intent names is
@@ -497,7 +503,16 @@ func StrayRules(spec domain.RoutingSpec, ruleList string) []StrayRule {
 			continue
 		}
 		pref, err := strconv.Atoi(field)
-		if err != nil || managed[pref] || (pref != prefMaster && (pref < prefDirect0 || pref >= prefFwmark)) {
+		if err != nil || managed[pref] {
+			continue
+		}
+		if slices.Contains(egressPrefs, pref) {
+			if sel, ok := parseSelector(strings.Fields(rest)); ok && sel.table == strconv.Itoa(EgressTable) {
+				out = append(out, StrayRule{Pref: pref})
+			}
+			continue
+		}
+		if pref != prefMaster && (pref < prefDirect0 || pref >= prefFwmark) {
 			continue
 		}
 		// `from all to <dst> lookup main` — the only shape Render writes there.

@@ -146,7 +146,7 @@ func EgressRouteReflects(spec domain.RoutingSpec, egressRoutes string) bool {
 // operator's own there is not ours to remove.
 func EgressLeftovers(ruleList, egressRoutes string) bool {
 	kernel := kernelRules(ruleList)
-	for _, pref := range []int{prefEgress, prefLifeline, prefRealityEgress} {
+	for _, pref := range egressPrefs {
 		for _, sel := range kernel[pref] {
 			if sel.table == strconv.Itoa(EgressTable) {
 				return true
