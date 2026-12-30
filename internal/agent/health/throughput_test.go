@@ -3,6 +3,11 @@ package health
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/shidoh/wgfleet/internal/domain"
@@ -10,7 +15,7 @@ import (
 
 // constProbe returns a fixed rate (and no error) every call.
 func constProbe(rate float64) ThroughputProbe {
-	return func(context.Context) (float64, error) { return rate, nil }
+	return func(context.Context) (ThroughputSample, error) { return ThroughputSample{BytesPerSec: rate}, nil }
 }
 
 func TestThroughputWatchdogHysteresis(t *testing.T) {
@@ -53,8 +58,8 @@ func TestThroughputWatchdogStaysHealthyAboveFloor(t *testing.T) {
 
 func TestThroughputWatchdogProbeErrorCountsAsBad(t *testing.T) {
 	w := &ThroughputWatchdog{MinBytesPerSec: 256000, DegradeAfter: 2}
-	errProbe := ThroughputProbe(func(context.Context) (float64, error) {
-		return 0, context.DeadlineExceeded
+	errProbe := ThroughputProbe(func(context.Context) (ThroughputSample, error) {
+		return ThroughputSample{}, context.DeadlineExceeded
 	})
 	w.Observe(context.Background(), 0, errProbe)
 	deg, chk := w.Observe(context.Background(), 0, errProbe)
@@ -68,9 +73,9 @@ func TestThroughputWatchdogPassiveRescuesBusyLink(t *testing.T) {
 	// running the active probe — the operator's false-positive scenario: a busy exit
 	// must not be auto-suspended just because a competing probe would read low.
 	w := &ThroughputWatchdog{MinBytesPerSec: 256000}
-	neverProbe := ThroughputProbe(func(context.Context) (float64, error) {
+	neverProbe := ThroughputProbe(func(context.Context) (ThroughputSample, error) {
 		t.Fatal("active probe must not run when live traffic already meets the floor")
-		return 0, nil
+		return ThroughputSample{}, nil
 	})
 	for i := 0; i < 5; i++ {
 		if deg, chk := w.Observe(context.Background(), 5000*1024, neverProbe); deg || !chk.OK {
@@ -118,52 +123,121 @@ func TestParseThroughput(t *testing.T) {
 	}
 }
 
-// One target is a measurement of that target. Cloudflare's speed page can answer
-// below the floor while other CDNs through the same tunnel give megabytes per
-// second, and the exit is then declared degraded again and again.
-func TestProbeBestStopsAtTheFirstTargetThatClearsTheFloor(t *testing.T) {
-	ctx := context.Background()
-	calls := []string{}
-	rates := map[string]float64{"a": 100, "b": 5000, "c": 9000}
-	measure := func(_ context.Context, u string) (float64, error) {
-		calls = append(calls, u)
-		return rates[u], nil
+// fakeTargets answers from a table; a target missing from it gives no verdict.
+func fakeTargets(rates map[string]float64, calls *[]string) func(context.Context, string) (float64, error) {
+	return func(_ context.Context, u string) (float64, error) {
+		*calls = append(*calls, u)
+		rate, ok := rates[u]
+		if !ok {
+			return 0, errors.New("error page")
+		}
+		return rate, nil
 	}
-	rate, err := probeBest(ctx, 1000, []string{"a", "b", "c"}, measure)
-	if err != nil || rate != 5000 {
-		t.Fatalf("got %v,%v want 5000", rate, err)
+}
+
+func TestProbeQuorum(t *testing.T) {
+	const floor = 1000
+	six := []string{"a", "b", "c", "d", "e", "f"}
+	cases := map[string]struct {
+		urls  []string
+		rates map[string]float64
+		rate  float64 // the second-best verdict, or the only one
+		calls int
+	}{
+		"two clear at once":                    {six, map[string]float64{"a": 5000, "b": 3000}, 3000, 2},
+		"one slow target is outvoted":          {six, map[string]float64{"a": 10, "b": 5000, "c": 3000}, 3000, 3},
+		"two dead targets are outvoted":        {six, map[string]float64{"a": 0, "b": 0, "c": 5000, "d": 3000}, 3000, 4},
+		"one fast target cannot carry it":      {six, map[string]float64{"a": 9000, "b": 0, "c": 20, "d": 10, "e": 9000}, 20, 4},
+		"a dead path stops at three misses":    {six, map[string]float64{"a": 0, "b": 0, "c": 0, "d": 9000, "e": 9000}, 0, 3},
+		"error pages do not vote":              {six, map[string]float64{"c": 5000, "f": 3000}, 3000, 6},
+		"one clear and one miss is not enough": {six, map[string]float64{"b": 5000, "e": 10}, 10, 6},
+		"a lone verdict decides":               {six, map[string]float64{"d": 5000}, 5000, 6},
+		"single target clears":                 {[]string{"a"}, map[string]float64{"a": 5000}, 5000, 1},
+		"single target misses":                 {[]string{"a"}, map[string]float64{"a": 10}, 10, 1},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			var calls []string
+			got, err := probeQuorum(context.Background(), floor, c.urls, fakeTargets(c.rates, &calls))
+			if err != nil || got.BytesPerSec != c.rate {
+				t.Errorf("rate = %v, %v; want %v", got.BytesPerSec, err, c.rate)
+			}
+			if len(calls) != c.calls {
+				t.Errorf("asked %v, want %d targets", calls, c.calls)
+			}
+		})
+	}
+}
+
+func TestProbeQuorumErrsOnlyWithoutAnyVerdict(t *testing.T) {
+	var calls []string
+	if _, err := probeQuorum(context.Background(), 1000, []string{"a", "b"}, fakeTargets(nil, &calls)); err == nil {
+		t.Fatal("no verdict from any target must be an error")
 	}
 	if len(calls) != 2 {
-		t.Errorf("did not stop at the first clearing target: %v", calls)
+		t.Errorf("gave up before asking every target: %v", calls)
 	}
 }
 
-func TestProbeBestReportsTheBestWhenNoneClears(t *testing.T) {
-	ctx := context.Background()
-	measure := func(_ context.Context, u string) (float64, error) {
-		return map[string]float64{"a": 100, "b": 300, "c": 200}[u], nil
+// The check detail is what an operator reads to tell a bad target from a bad path.
+func TestThroughputWatchdogDetailNamesTheMissedTargets(t *testing.T) {
+	w := &ThroughputWatchdog{MinBytesPerSec: 256000}
+	urls := []string{"https://a.example/f", "https://b.example/f", "https://c.example/f"}
+	probe := func(ctx context.Context) (ThroughputSample, error) {
+		var calls []string
+		return probeQuorum(ctx, w.MinBytesPerSec, urls, fakeTargets(map[string]float64{urls[0]: 9e6, urls[1]: 0}, &calls))
 	}
-	rate, err := probeBest(ctx, 1000, []string{"a", "b", "c"}, measure)
-	if err != nil || rate != 300 {
-		t.Fatalf("got %v,%v want the best (300)", rate, err)
-	}
-}
-
-// A target that cannot be measured at all is skipped, and only when every target
-// fails is the probe an error — that is what the watchdog counts as a bad sample.
-func TestProbeBestErrsOnlyWhenNothingMeasured(t *testing.T) {
-	ctx := context.Background()
-	failing := func(_ context.Context, u string) (float64, error) {
-		if u == "a" {
-			return 0, errors.New("no route")
+	_, chk := w.Observe(context.Background(), 0, probe)
+	for _, want := range []string{"1 of 2 targets cleared", "b.example 0 KiB/s", "no verdict: c.example"} {
+		if !strings.Contains(chk.Detail, want) {
+			t.Errorf("detail %q lacks %q", chk.Detail, want)
 		}
-		return 2000, nil
 	}
-	if rate, err := probeBest(ctx, 1000, []string{"a", "b"}, failing); err != nil || rate != 2000 {
-		t.Fatalf("one failing target poisoned the probe: %v,%v", rate, err)
+}
+
+func TestRotatedKeepsEveryTarget(t *testing.T) {
+	in := []string{"a", "b", "c"}
+	if got := rotated(in, 1); !slices.Equal(got, []string{"b", "c", "a"}) {
+		t.Errorf("rotated = %v", got)
 	}
-	allFail := func(context.Context, string) (float64, error) { return 0, errors.New("no route") }
-	if _, err := probeBest(ctx, 1000, []string{"a", "b"}, allFail); err == nil {
-		t.Fatal("every target failing must be an error")
+	if !slices.Equal(in, []string{"a", "b", "c"}) {
+		t.Errorf("input modified: %v", in)
+	}
+}
+
+// Through real curl: what counts as a verdict and what does not.
+func TestThroughputProbeVerdicts(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not installed")
+	}
+	t.Setenv("no_proxy", "*") // the targets are local; a developer's proxy must not answer for them
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write(make([]byte, probeRangeBytes))
+	}))
+	defer srv.Close()
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+
+	cases := map[string]struct {
+		url     string
+		verdict bool
+		moved   bool
+	}{
+		"download":           {srv.URL + "/file", true, true},
+		"error page":         {srv.URL + "/other", false, false},
+		"refused connection": {closed.URL, true, false},
+		"unresolvable name":  {"http://target.invalid/file", false, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := NewThroughputProbe("", c.url, 1000)(context.Background())
+			if (err == nil) != c.verdict || (got.BytesPerSec > 0) != c.moved {
+				t.Errorf("got %+v, %v; want verdict=%v moved=%v", got, err, c.verdict, c.moved)
+			}
+		})
 	}
 }

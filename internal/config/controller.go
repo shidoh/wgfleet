@@ -197,7 +197,7 @@ type FleetSection struct {
 	// exit overrides it with exits[].warp_ip_family.
 	WARPIPFamily string `koanf:"warp_ip_family"`
 	// EgressThroughputProbeURL overrides the URL each exit downloads to measure its
-	// egress throughput. Empty ⇒ the agent default (health.DefaultThroughputProbeURL).
+	// egress throughput. Empty ⇒ the agent default targets (health.DefaultThroughputProbeURLs).
 	EgressThroughputProbeURL string `koanf:"egress_throughput_probe_url"`
 	// ReconcileInterval is the fleet-wide agent reconcile cadence baked into every
 	// node's agent.yaml at provisioning (agent.reconcile_interval). It governs how

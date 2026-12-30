@@ -113,7 +113,7 @@ func (a *agent) watchThroughput(ctx context.Context, spec domain.NodeSpec) (bool
 	passive := a.passiveEgressBytesPerSec(spec.Routing.EgressInterface)
 	probe := health.NewThroughputProbe(spec.Routing.EgressInterface, spec.EgressThroughputProbeURL, float64(spec.EgressThroughputMinBps))
 	throttled, chk := a.throughput.Observe(ctx, passive, probe)
-	// Re-baseline the byte counter AFTER the probe so the probe's own ~256 KiB
+	// Re-baseline the byte counter AFTER the probe so the probe's own downloads
 	// (when it ran) are not counted as "live traffic" in next pass's passive
 	// measurement — the watchdog must not measure its own probe (network review H1).
 	a.resnapshotEgressBytes(spec.Routing.EgressInterface)
@@ -136,6 +136,6 @@ func warpWorks(ctx context.Context, spec domain.NodeSpec, probes health.ExitProb
 		return true
 	}
 	floor := float64(spec.EgressThroughputMinBps)
-	rate, err := health.NewThroughputProbe(egressfo.WARPInterface, spec.EgressThroughputProbeURL, floor)(ctx)
-	return err == nil && rate >= floor
+	sample, err := health.NewThroughputProbe(egressfo.WARPInterface, spec.EgressThroughputProbeURL, floor)(ctx)
+	return err == nil && sample.BytesPerSec >= floor
 }

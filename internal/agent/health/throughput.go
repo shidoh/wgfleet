@@ -2,8 +2,12 @@ package health
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net/url"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,77 +24,96 @@ const (
 	// DefaultThroughputRecoverAfter is the consecutive at-or-above-floor probes
 	// before the watchdog clears the degraded state.
 	DefaultThroughputRecoverAfter = 2
-	// DefaultThroughputProbeURL downloads ~256 KiB from Cloudflare's speed endpoint.
-	// It is enough to separate a throttled path (tens of KB/s) from a healthy one
-	// (MB/s) while costing little data. Routing this through WARP still exposes a
-	// throttled exit (a throttled exit stalls fetching it via wgcf). Override
-	// per fleet for a stricter, non-Cloudflare target.
-	DefaultThroughputProbeURL = "https://speed.cloudflare.com/__down?bytes=262144"
 	// probeRangeBytes bounds every probe download to the same 256 KiB, whatever the
-	// file behind the URL is: the alternates below are 1 MB files served with
-	// Range support, and a probe that downloaded all of it would cost four times
-	// the data for the same answer.
+	// size of the file behind the URL. It is enough to separate a throttled path
+	// (tens of KB/s) from a healthy one (MB/s) while costing little data.
 	probeRangeBytes = 262144
+	// throughputQuorum is how many targets must clear the floor for a healthy
+	// verdict, out of at most throughputPanel that gave one. Two of four: one fast
+	// target cannot vouch for a path that is dead elsewhere, and two bad targets
+	// cannot condemn a good one.
+	throughputQuorum = 2
+	throughputPanel  = 4
+	// probeConnectTimeoutSeconds bounds name lookup, TCP and TLS together, so a path
+	// that connects nowhere is settled without spending the whole probeTimeout on
+	// every target.
+	probeConnectTimeoutSeconds = 4
+	// curlResolveFailed is curl's exit code for a hostname that did not resolve.
+	curlResolveFailed = 6
 )
 
-// DefaultThroughputProbeURLs are the targets the watchdog tries IN ORDER, stopping
-// at the first that clears the floor.
+// DefaultThroughputProbeURLs are the targets the watchdog polls, each run starting
+// at a random one. They belong to six operators in six networks, because a
+// measurement of one target is a measurement of that target, not of the path.
 //
-// One target is not a bandwidth measurement, it is a measurement of that target.
-// An exit can be declared throughput-degraded repeatedly when
-// speed.cloudflare.com alone answers its 256 KiB slowly (hundreds of ms to seconds,
-// below the 250 KiB/s floor) while other CDNs, through the SAME WARP tunnel and the
-// SAME egress address, answer in tens of milliseconds at megabytes per second. TCP
-// and TLS to Cloudflare complete quickly; the delay is that endpoint deciding when
-// to start sending. Every verdict built on it — the check, the controller's
-// auto-suspend, the reload cascade behind it — is then a verdict about a speed-test
-// page. Spread across independent operators, like the exit-reachability probe.
+// None is served by Cloudflare. Traffic to a Cloudflare-hosted site never leaves
+// the network a WARP egress enters, so it stays fast while everything beyond is
+// unreachable — the failure the watchdog is there to see. Files are ones their
+// operators publish for automated download, at URLs that carry no version.
 var DefaultThroughputProbeURLs = []string{
-	DefaultThroughputProbeURL,
-	"https://cachefly.cachefly.net/1mb.test",
-	"https://proof.ovh.net/files/1Mb.dat",
+	"https://fsn1-speed.hetzner.com/100MB.bin",
+	"https://deb.debian.org/debian/dists/stable/main/Contents-amd64.gz",                                 // Fastly
+	"https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip",                                          // CloudFront
+	"https://fra-de-ping.vultr.com/vultr.com.100MB.bin",                                                 // Vultr
+	"https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb",                         // Google
+	"https://download.oracle.com/otn_software/linux/instantclient/instantclient-basiclite-linuxx64.zip", // Akamai
 }
 
-// ThroughputProbe measures the egress throughput in bytes/sec, or returns an
-// error if the measurement could not be taken at all. A throttled-but-reachable
-// path returns a low rate with no error (the watchdog thresholds it); only a
-// total failure to measure is an error.
-type ThroughputProbe func(ctx context.Context) (bytesPerSec float64, err error)
+// ThroughputSample is one probe's answer: the rate to hold against the floor and
+// how the targets voted, for the operator reading the check.
+type ThroughputSample struct {
+	BytesPerSec float64
+	Detail      string
+}
+
+// ThroughputProbe measures the egress throughput, or returns an error if no target
+// gave a verdict. A throttled-but-reachable path returns a low rate with no error
+// (the watchdog thresholds it).
+type ThroughputProbe func(ctx context.Context) (ThroughputSample, error)
 
 // NewThroughputProbe builds the real throughput probe: it downloads through iface
-// (empty ⇒ default route) from the given targets in order and returns the best
-// bytes/sec it saw, stopping at the first that clears floor. An explicit override
-// URL (the fleet's egress_throughput_probe_url) replaces the default list rather
-// than joining it: an operator who names a target means that target. Exported so
-// the agent can build one for the active egress (the watchdog) and a separate one
-// for wgcf (the failover recovery probe, which must test the preferred egress's
-// throughput, not just its reachability).
+// (empty ⇒ default route) from the default targets and returns the rate a quorum of
+// them reached. An explicit override URL (the fleet's egress_throughput_probe_url)
+// replaces the default list rather than joining it: an operator who names a target
+// means that target, and its verdict alone decides. Exported so the agent can build
+// one for the active egress (the watchdog) and a separate one for wgcf (the failover
+// recovery probe, which must test the preferred egress's throughput, not just its
+// reachability).
 func NewThroughputProbe(iface, override string, floor float64) ThroughputProbe {
-	urls := DefaultThroughputProbeURLs
-	if override != "" {
-		urls = []string{override}
-	}
-	return func(ctx context.Context) (float64, error) {
-		return probeBest(ctx, floor, urls, func(ctx context.Context, url string) (float64, error) {
-			return throughputProbe(iface, url)(ctx)
+	return func(ctx context.Context) (ThroughputSample, error) {
+		// A random start spreads the load over the targets and keeps the same few
+		// from deciding every pass.
+		urls := rotated(DefaultThroughputProbeURLs, rand.IntN(len(DefaultThroughputProbeURLs)))
+		if override != "" {
+			urls = []string{override}
+		}
+		return probeQuorum(ctx, floor, urls, func(ctx context.Context, target string) (float64, error) {
+			return measureThroughput(ctx, iface, target)
 		})
 	}
 }
 
-// probeBest is the target-selection half, free of curl so it is testable: try the
-// targets in order, return the first rate at or above floor, otherwise the best
-// rate seen; an error only when NO target produced a measurement. Sequential on
-// purpose — concurrent downloads on a genuinely 2 Mbit path would each read a
-// third of it and fail a healthy exit — and the early exit keeps the common case
-// at one download.
-func probeBest(ctx context.Context, floor float64, urls []string, measure func(ctx context.Context, url string) (float64, error)) (float64, error) {
+// rotated returns a copy of urls starting at index n.
+func rotated(urls []string, n int) []string {
+	return slices.Concat(urls[n:], urls[:n])
+}
+
+// probeQuorum is the voting half, free of curl so it is testable. It asks targets in
+// order until throughputQuorum of them clear floor or so many miss that no panel of
+// throughputPanel could reach the quorum. A target that gives no verdict is replaced
+// by the next one. The rate returned is the quorum-th best, which is at or above
+// floor exactly when the quorum cleared it; with fewer verdicts than the quorum, all
+// of them must clear. Sequential on purpose — concurrent downloads on a genuinely
+// 2 Mbit path would each read a fraction of it and fail a healthy exit.
+func probeQuorum(ctx context.Context, floor float64, urls []string, measure func(ctx context.Context, target string) (float64, error)) (ThroughputSample, error) {
 	var (
-		best     float64
-		measured bool
-		firstErr error
+		rates            []float64
+		missed, abstains []string
+		firstErr         error
 	)
 	for _, u := range urls {
-		if ctx.Err() != nil {
+		cleared := len(rates) - len(missed)
+		if ctx.Err() != nil || cleared == throughputQuorum || len(missed) > throughputPanel-throughputQuorum {
 			break
 		}
 		rate, err := measure(ctx, u)
@@ -98,53 +121,71 @@ func probeBest(ctx context.Context, floor float64, urls []string, measure func(c
 			if firstErr == nil {
 				firstErr = err
 			}
+			abstains = append(abstains, targetHost(u))
 			continue
 		}
-		measured = true
-		if rate >= floor && floor > 0 {
-			return rate, nil
-		}
-		if rate > best {
-			best = rate
+		rates = append(rates, rate)
+		if rate < floor {
+			missed = append(missed, targetHost(u)+" "+kbPerSec(rate))
 		}
 	}
-	if !measured {
+	if len(rates) == 0 {
 		if firstErr == nil {
-			firstErr = fmt.Errorf("throughput probe: no targets")
+			firstErr = errors.New("no target was asked")
 		}
-		return 0, firstErr
+		return ThroughputSample{}, fmt.Errorf("throughput probe: no verdict from any target: %w", firstErr)
 	}
-	return best, nil
+
+	detail := fmt.Sprintf("%d of %d targets cleared", len(rates)-len(missed), len(rates))
+	if len(missed) > 0 {
+		detail += "; missed: " + strings.Join(missed, ", ")
+	}
+	if len(abstains) > 0 {
+		detail += "; no verdict: " + strings.Join(abstains, ", ")
+	}
+	slices.Sort(rates)
+	quorum := min(throughputQuorum, len(rates))
+	return ThroughputSample{BytesPerSec: rates[len(rates)-quorum], Detail: detail}, nil
 }
 
-// throughputProbe downloads url through iface (empty ⇒ default route, e.g. direct
-// egress) and returns the achieved bytes/sec. It tolerates a max-time abort: curl
-// still reports the partial size_download/time_total, which for a throttled path
-// is exactly the low rate we want to detect — so a timeout is a slow result, not
-// an error. Only an unparseable/empty result (connect failure) is an error.
-func throughputProbe(iface, url string) ThroughputProbe {
-	if url == "" {
-		url = DefaultThroughputProbeURL
+// targetHost names a target in the check detail.
+func targetHost(target string) string {
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" {
+		return target
 	}
-	return func(ctx context.Context) (float64, error) {
-		args := []string{"-s", "-o", "/dev/null", "-w", "%{http_code} %{size_download} %{time_total}",
-			"--max-time", strconv.Itoa(int(probeTimeout.Seconds())),
-			// Same 256 KiB from every target; a server without Range support simply
-			// sends the whole file, which is what the Cloudflare URL already sizes.
-			"-r", "0-" + strconv.Itoa(probeRangeBytes-1)}
-		if iface != "" {
-			args = append(args, "--interface", iface)
-		}
-		args = append(args, url)
-		// Ignore the exit code: a --max-time abort (exit 28) on a throttled path still
-		// prints a valid "size time" line on stdout, which is the slow rate we want.
-		out, _ := exec.CommandContext(ctx, "curl", args...).Output()
-		rate, ok := parseThroughput(string(out))
-		if !ok {
-			return 0, fmt.Errorf("throughput probe via %q produced no measurement", ifaceOrDefault(iface))
-		}
-		return rate, nil
+	return u.Host
+}
+
+// measureThroughput downloads target through iface (empty ⇒ default route, e.g.
+// direct egress) and returns the achieved bytes/sec. It tolerates a timeout: curl
+// still reports the partial size_download/time_total, which for a throttled path is
+// exactly the low rate we want to detect. A connection that never opens is a rate of
+// zero for the same reason. An error is a target that says nothing about the path:
+// an HTTP error status, or a name that does not resolve.
+func measureThroughput(ctx context.Context, iface, target string) (float64, error) {
+	args := []string{"-s", "-o", "/dev/null", "-w", "%{http_code} %{size_download} %{time_total}",
+		"--connect-timeout", strconv.Itoa(probeConnectTimeoutSeconds),
+		"--max-time", strconv.Itoa(int(probeTimeout.Seconds())),
+		// A server without Range support sends the whole file; the rate still holds,
+		// only the data cost is higher.
+		"-r", "0-" + strconv.Itoa(probeRangeBytes-1)}
+	if iface != "" {
+		args = append(args, "--interface", iface)
 	}
+	args = append(args, target)
+	// Any other exit code is ignored: a timeout (exit 28) on a throttled path still
+	// prints a valid line on stdout, which is the slow rate we want.
+	out, err := exec.CommandContext(ctx, "curl", args...).Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == curlResolveFailed {
+		return 0, fmt.Errorf("%s did not resolve", targetHost(target))
+	}
+	rate, ok := parseThroughput(string(out))
+	if !ok {
+		return 0, fmt.Errorf("%s via %s gave no measurement", targetHost(target), ifaceOrDefault(iface))
+	}
+	return rate, nil
 }
 
 func ifaceOrDefault(iface string) string {
@@ -226,10 +267,11 @@ func (w *ThroughputWatchdog) Observe(ctx context.Context, passiveBytesPerSec flo
 		if pr, err := probe(ctx); err != nil {
 			detail += ", probe failed: " + err.Error()
 		} else {
-			detail += fmt.Sprintf(", probe %s", kbPerSec(pr))
-			if pr > rate {
-				rate = pr
+			detail += fmt.Sprintf(", probe %s", kbPerSec(pr.BytesPerSec))
+			if pr.Detail != "" {
+				detail += " (" + pr.Detail + ")"
 			}
+			rate = max(rate, pr.BytesPerSec)
 		}
 	}
 	if rate < 0 {
