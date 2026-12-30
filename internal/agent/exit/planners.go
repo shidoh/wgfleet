@@ -23,7 +23,6 @@ import (
 	"github.com/shidoh/wgfleet/internal/netfw"
 	"github.com/shidoh/wgfleet/internal/routing"
 	"github.com/shidoh/wgfleet/internal/wg"
-	"github.com/shidoh/wgfleet/internal/xray"
 )
 
 // Input is everything the exit planners need beyond the NodeSpec. PrivateKey is
@@ -66,9 +65,10 @@ type Input struct {
 	Gate       *camouflage.Gate
 }
 
-// Planners returns the ordered exit reconcilers: firewall first (so the box is
-// protected before interfaces come up), then the WG interface, the WARP egress,
-// routing, and the DNS filter.
+// Planners returns the ordered exit reconcilers: policy routing and the firewall
+// first (so clients have a floor under them and the box is protected before
+// interfaces come up), then the WG interface, the WARP egress and its route, and the
+// DNS filter.
 func Planners(in Input) []reconcile.Planner {
 	up := in.IfaceUp
 	if up == nil {
@@ -77,6 +77,10 @@ func Planners(in Input) []reconcile.Planner {
 	return []reconcile.Planner{
 		// Node tuning first (BBR congestion control); cheap, independent of the rest.
 		tuning.BBRPlanner(),
+		// Ahead of everything that lets a client packet in — the firewall's holes, the
+		// interfaces, the REALITY inbound — because until it has run such a packet
+		// follows the main table out of the uplink. It needs nothing that comes later.
+		routingPlanner{statePath: in.Paths.RoutingState},
 		firewallPlanner{path: in.Paths.NFT, wgConf: in.Paths.WGConf, overlayMSS: in.OverlayMSS, asBlacklistCache: in.Paths.ASBlacklist, warpMTUCache: in.Paths.WARPMTUCache},
 		wgPlanner{path: in.Paths.WGConf, privateKey: in.PrivateKey, up: up},
 		// The reserve client leg (LifelineSpec), right behind the exit's own AWG
@@ -86,7 +90,9 @@ func Planners(in Input) []reconcile.Planner {
 		// Before the WARP planner: a pick made this pass is rendered this pass.
 		newWARPEndpointPlanner(in),
 		warpPlanner{path: in.Paths.WGCF, dir: in.Paths.WARPDir, warp: in.WARP, up: up, warpMTUCache: in.Paths.WARPMTUCache, endpointState: in.Paths.WARPEndpointState},
-		routingPlanner{statePath: in.Paths.RoutingState},
+		// Right behind the interface it needs, so a wgcf bounced above gets its route
+		// back in the same pass.
+		egressRoutePlanner{},
 		dnsPlanner{configPath: in.Paths.DNS, composePath: in.Paths.DNSCompose, sysctlPath: in.Paths.NonlocalBindSysctl},
 		// REALITY/XHTTP inbound (ADR-0025): renders + runs the xray container when the
 		// exit's active transport set includes reality; a no-op otherwise. Its
@@ -457,6 +463,9 @@ func shArg(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + 
 
 // --- WARP egress (wgcf) ---
 
+// wgcfTimeoutSeconds bounds one call of the wgcf tool.
+const wgcfTimeoutSeconds = 60
+
 type warpPlanner struct {
 	path         string
 	dir          string // WARPDir: where wgcf keeps the account + generated profile
@@ -467,7 +476,9 @@ type warpPlanner struct {
 	endpointState string
 }
 
-func (warpPlanner) Component() string { return "warp egress (wgcf)" }
+const warpComponent = "warp egress (wgcf)"
+
+func (warpPlanner) Component() string { return warpComponent }
 
 func (p warpPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconcile.Action, error) {
 	if !spec.EgressChainHas(domain.EgressWARP) {
@@ -484,9 +495,11 @@ func (p warpPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconcile.
 		// generate the profile. Idempotent: register only when there is no account
 		// file, generate every pass (it just rewrites the profile from the account).
 		// The NEXT reconcile reads + parses the profile and renders the interface.
+		// Bounded: both call Cloudflare's API, and one that never answers would hold up
+		// the pass, and with it the failover that gets clients off a dead WARP.
 		cmd := fmt.Sprintf(
-			"mkdir -p %s && cd %s && { test -f wgcf-account.toml || wgcf register --accept-tos; } && wgcf generate",
-			shArg(p.dir), shArg(p.dir))
+			"mkdir -p %s && cd %s && { test -f wgcf-account.toml || timeout %d wgcf register --accept-tos; } && timeout %d wgcf generate",
+			shArg(p.dir), shArg(p.dir), wgcfTimeoutSeconds, wgcfTimeoutSeconds)
 		return []reconcile.Action{reconcile.ExecAction(
 			"register + generate Cloudflare WARP profile (wgcf)", "sh", "-c", cmd,
 		)}, nil
@@ -532,208 +545,6 @@ func (p warpPlanner) isUp() bool {
 		return ipLinkUp(ifaceName(p.path))
 	}
 	return p.up(ifaceName(p.path))
-}
-
-// --- policy routing ---
-
-// directEgressMarker is the routing state-file content for a direct-egress exit.
-// It is deliberately a comment line that can never appear in a routing Script
-// (which holds ip rule/route/conntrack/sysctl commands), so the WARP↔direct
-// transition is always a content change the FileAction gate detects.
-const directEgressMarker = "# direct egress: no policy routing\n"
-
-type routingPlanner struct {
-	statePath string
-	// applied reports whether the live kernel still reflects the routing intent.
-	// nil ⇒ a real `ip rule list` + `ip route show` probe; tests inject a stub.
-	applied func(domain.RoutingSpec) bool
-	// stray lists the rules of ours still in the kernel that the intent no longer
-	// asks for. nil ⇒ a real `ip rule list` probe; tests inject a stub.
-	stray func(domain.RoutingSpec) []routing.StrayRule
-}
-
-func (routingPlanner) Component() string { return "policy routing" }
-
-func (p routingPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconcile.Action, error) {
-	// Scope the egress rule to THIS exit's client pool so only client traffic is
-	// WARP-routed — never the host's own. The pool is not a wire field;
-	// derive it agent-side from the WG server spec the agent already holds.
-	rspec := spec.Routing
-	rspec.ClientCIDR = spec.WGServer.AddressPool
-	// When this exit runs the REALITY transport, its xray inbound dials from the
-	// host and marks its sockets so policy routing sends them through WARP, not the
-	// host default route. Mirror that mark into the routing intent so
-	// the matching `fwmark <mark> lookup <egress-table>` rule is rendered (ADR-0025).
-	// Only meaningful with a WARP egress; routing.Render no-ops for direct egress.
-	if spec.HasTransport(domain.TransportRealityXHTTP) {
-		rspec.RealityEgressMark = xray.EgressMark
-	}
-	// The lifeline pool follows the same rule as the primary one, and only when the
-	// lifeline itself egresses through WARP. The two are separately switchable on
-	// purpose (LifelineSpec.Egress is its own field): the reserve leg is the one
-	// that has to keep working when the egress the primary pool uses is what got
-	// blocked, so a direct lifeline must not be dragged into WARP behind it.
-	if spec.Lifeline != nil && spec.Lifeline.Egress == domain.EgressWARP {
-		rspec.LifelineCIDR = spec.Lifeline.AddressPool
-	}
-	steps, err := routing.Render(rspec)
-	if err != nil {
-		return nil, err
-	}
-	if len(steps) == 0 {
-		// Direct egress runs no policy routing — but if the state file currently holds
-		// a WARP ruleset, the active egress just switched WARP→direct (a censorship
-		// failover, ADR-0017). routing.Render can't see that transition: it is handed
-		// only the new direct intent and returns nothing.
-		//
-		// Rendering nothing is not the same as undoing something, and for a long time
-		// this branch confused the two. It flushed conntrack and stopped there, so
-		// `ip rule from <pool> lookup <egress-table>` and the table's `default dev
-		// wgcf` survived in the kernel — and warpPlanner keeps wgcf UP on purpose, so
-		// there was still a live interface for them to point at. Every client packet
-		// went on being policy-routed into the tunnel ADR-0017 had just declared
-		// blocked, and the flush re-pinned the flows onto that same dead path. The
-		// whole failover was a no-op in the data plane.
-		//
-		// TeardownActions is the exact inverse of Render and ends with its own
-		// conntrack flush, so it subsumes what this branch used to do. Its deletes
-		// tolerate "does not exist", which is what makes it safe on a node that never
-		// had WARP. The state-file marker keeps it a one-shot: it fires only on the
-		// pass the intent actually changes.
-		file, err := reconcile.FileAction(p.statePath, []byte(directEgressMarker), 0o644, nil)
-		if err != nil {
-			return nil, err
-		}
-		actions := []reconcile.Action{file}
-		if file.Changes() {
-			actions = append(actions, routingExecActions(routing.TeardownActions())...)
-		} else {
-			actions = append(actions, reconcile.NoChangeAction("policy routing", "direct egress, no policy routing"))
-		}
-		return actions, nil
-	}
-
-	// Gate the routing commands on a state file describing the desired intent.
-	// The kernel keeps applied rules until reboot, so re-running `ip rule add` /
-	// `conntrack -D` every pass is both wasteful and wrong: conntrack must be
-	// flushed on route CHANGE, not on a timer. The state file lives on tmpfs
-	// (/run), so a reboot clears it alongside the kernel rules and the next pass
-	// re-applies from scratch.
-	script := routing.Script(steps)
-	prev, _ := os.ReadFile(p.statePath) // absent on a first apply: "" takes the full set
-	file, err := reconcile.FileAction(p.statePath, []byte(script), 0o644, nil)
-	if err != nil {
-		return nil, err
-	}
-	actions := []reconcile.Action{file}
-	// A rule at a priority the new intent no longer uses is replaced by nothing and
-	// would outlive the change. Deleted AFTER the rules are re-added: a shortened
-	// list shifts its later CIDRs down, and deleting the old tail first would
-	// leave one of them with no rule until its new priority is written.
-	var dropped []reconcile.Action
-	if file.Changes() {
-		for _, pref := range routing.RulePrefsDropped(string(prev), script) {
-			dropped = append(dropped, routingExecActions([]routing.Step{routing.DeleteRuleStep(pref)})...)
-		}
-	}
-	switch {
-	case file.Changes() && routing.OnlyDirectRulesDiffer(string(prev), script):
-		// Only `to <cidr> lookup main` rules came or went — another master's
-		// address, say. Flushing all of conntrack for that would stall every
-		// long-lived flow on the exit over a change that touches almost none of
-		// them. But the flows TO those destinations did change path, and a forwarded
-		// client flow keeps the source NAT of the path it used to take: forget
-		// those, once the rules are in, and nothing else.
-		actions = append(actions, routingExecActions(routing.WithoutConntrackFlush(steps))...)
-		actions = append(actions, dropped...)
-		for _, cidr := range routing.DirectCIDRsChanged(string(prev), script) {
-			// Best-effort like the global flush: `conntrack -D` exits non-zero when
-			// it matched no flow, which is the ordinary case for a new destination.
-			actions = append(actions, reconcile.BestEffortExecAction(
-				"forget flows to "+cidr+": its route changed", "conntrack", "-D", "-d", cidr))
-		}
-	case file.Changes():
-		// Intent changed: apply the full set (incl. the conntrack flush).
-		actions = append(actions, routingExecActions(steps)...)
-		actions = append(actions, dropped...)
-	case !p.isApplied(rspec):
-		// Intent unchanged but the live kernel no longer reflects it — someone
-		// flushed or edited `ip rule`/`ip route` by hand, or a partial state.
-		// Re-apply the full idempotent set to self-heal (ADR-0015 live-kernel
-		// drift repair). The conntrack flush rides along, which is correct: the
-		// path was effectively broken.
-		actions = append(actions, routingExecActions(steps)...)
-	default:
-		// Everything the intent names is there. What is left to check is the
-		// opposite: a rule of ours it does NOT name. The delete at the change is
-		// one-shot, so one that pass left behind would otherwise stay until reboot,
-		// keeping client traffic to its destination off the egress.
-		strays := p.strayRules(rspec)
-		if len(strays) == 0 {
-			actions = append(actions, reconcile.NoChangeAction("policy routing", "intent unchanged; kernel reflects it"))
-			break
-		}
-		for _, r := range strays {
-			actions = append(actions, routingExecActions([]routing.Step{routing.DeleteRuleStep(r.Pref)})...)
-			actions = append(actions, reconcile.BestEffortExecAction(
-				"forget flows to "+r.To+": its route changed", "conntrack", "-D", "-d", r.To))
-		}
-	}
-	return actions, nil
-}
-
-func (p routingPlanner) strayRules(r domain.RoutingSpec) []routing.StrayRule {
-	if p.stray != nil {
-		return p.stray(r)
-	}
-	// Unreadable ⇒ nothing stray: a delete is never issued on a guess.
-	rules, err := exec.Command("ip", "rule", "list").Output()
-	if err != nil {
-		return nil
-	}
-	return routing.StrayRules(r, string(rules))
-}
-
-func (p routingPlanner) isApplied(r domain.RoutingSpec) bool {
-	if p.applied == nil {
-		return routingApplied(r)
-	}
-	return p.applied(r)
-}
-
-// routingExecActions wraps routing steps as reconcile exec actions, honoring the
-// best-effort flag (e.g. `ip rule del` of a rule that is not there yet).
-func routingExecActions(steps []routing.Step) []reconcile.Action {
-	out := make([]reconcile.Action, 0, len(steps))
-	for _, s := range steps {
-		if s.BestEffort {
-			out = append(out, reconcile.BestEffortExecAction(s.Summary, s.Argv...))
-		} else {
-			out = append(out, reconcile.ExecAction(s.Summary, s.Argv...))
-		}
-	}
-	return out
-}
-
-// routingApplied is the real kernel probe behind routingPlanner.isApplied: it
-// captures `ip rule list` and `ip route show table <EgressTable>` and asks the
-// pure routing.KernelReflects whether the intent is still in force. Any exec
-// error (non-Linux dev box, missing iproute2) reports "not applied", so the
-// planner re-emits the apply steps — harmless in plan mode, self-healing on a
-// real node.
-func routingApplied(r domain.RoutingSpec) bool {
-	if r.EgressInterface == "" {
-		return true // direct egress: nothing to verify
-	}
-	rules, err := exec.Command("ip", "rule", "list").Output()
-	if err != nil {
-		return false
-	}
-	routes, err := exec.Command("ip", "route", "show", "table", fmt.Sprintf("%d", routing.EgressTable)).Output()
-	if err != nil {
-		return false
-	}
-	return routing.KernelReflects(r, string(rules), string(routes))
 }
 
 // --- dns filter ---

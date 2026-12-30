@@ -782,7 +782,7 @@ All keys: [configuration.md#2-controller-the-controller-process](configuration.m
 | Exit | `reality-inbound` | the active transport is REALITY+XHTTP, without `transports.reality.exit_initiated` | Replaces `wg-handshake`: the AWG server is then a warm standby with no handshake, and checking it would mark a healthy exit Degraded. |
 | Exit | `reality-bridge` | `transports.reality.exit_initiated` and the active transport is REALITY+XHTTP | Replaces `reality-inbound`: the bridge holds a connection to at least one master's portal. A freshly restarted bridge gets 5 s before it fails. One master unreachable shows only in `wgfleet_agent_reality_bridge_connected{master}` and `WgfleetRealityBridgeDown`. |
 | Exit | `egress-reachability` | always | Reports ok, degraded or blocked — the censorship signal. |
-| Exit | `egress-active` | always | The egress method actually in use (`warp`, `direct`), which is not always the configured one: a blocked WARP fails over on its own. |
+| Exit | `egress-active` | always | The egress method actually in use (`warp`, `direct`), which is not always the configured one: a WARP that is blocked or does not come up fails over on its own, if `egress_fallback` allows it. See [WARP is down](#warp-is-down). |
 | Exit | `egress-throughput` | a throughput floor is set (`min_egress_throughput_kbytes`, or the fleet floor) | Three consecutive below-floor passes report **Degraded**, two at or above the floor clear it. A sustained collapse also fails the egress over to the next method, the same way a block does. A probe target that answers with an HTTP error is skipped, not measured. |
 | Exit | `warp-egress` | `egress: warp` | A dead endpoint is replaced on its own: see [WARP endpoint fallback](#warp-endpoint-fallback). |
 | Exit | `dns-filter` | `dns.enabled`, once the resolver has its listen address | Passes only when the resolver answers with an address; SERVFAIL, NXDOMAIN or an empty answer fail it. |
@@ -808,6 +808,34 @@ If an agent goes silent, the controller's **staleness sweep** demotes its node
 (`Ready`/`Reconciling`) to **Degraded** after `controller.staleness_after`
 (default 3 m; `<0` disables). `Error` nodes keep their failure reason. When the
 agent recovers, its next report restores the state.
+
+### WARP is down
+
+An exit with `egress: warp` sends client traffic through WARP or not at all. While WARP is down, what clients send is dropped on the exit: it never leaves with the node's own IP unless `direct` is in the egress chain.
+
+| `egress` / `egress_fallback` | WARP does not work |
+|---|---|
+| `warp` / none | Clients of this exit have no internet until WARP is back. Masters move them to another exit when their probe through this one fails. |
+| `warp` / `[direct]` | The same for three passes (30 s each), then the exit moves to `direct` and clients leave with the node's own IP. It returns after two passes in a row in which WARP works. |
+
+"Does not work" is a failed `warp-egress` check, or a failed component: `warp egress (wgcf)` (registration, `wg-quick up`) or `warp route (wgcf)`. A failure of any other component neither starts a failover nor holds one back.
+
+What is never dropped: the node's own traffic (SSH, DNS, the WARP handshake, the controller link), traffic to the masters, direct CIDRs, and a lifeline with `egress: direct`.
+
+- **State.** While a WARP component fails, the node is in **Error**, also after it moved to `direct`: `egress-active` shows the egress in use, and `egress-reachability` the reason once it counts as blocked.
+- **Agent restart.** The choice is not kept: the agent starts on the preferred egress, so an exit on `direct` with WARP still down drops client traffic for three passes again.
+- **Reboot.** The rules are gone until the agent's first pass. AmneziaWG clients and the lifeline wait for it, because the agent brings their interfaces up after the rules. The REALITY inbound does not: Docker starts its container on its own, and until that first pass its clients leave with the node's own IP.
+
+Check on the exit:
+
+```bash
+ip rule list                  # 300 (clients), 305 (lifeline on WARP), 310 (REALITY) → lookup 51820
+ip route show table 51820     # WARP up:   default dev wgcf + blackhole default metric 1000
+                              # WARP down: blackhole default metric 1000 only — clients are dropped
+                              # on direct: neither the rules above nor the blackhole
+```
+
+The agent compares both with the kernel on every pass and puts back what is missing.
 
 ### WARP endpoint fallback
 

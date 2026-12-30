@@ -193,9 +193,10 @@ func TestKernelReflects(t *testing.T) {
 		"100:\tfrom all to 203.0.113.1 lookup main\n" +
 		"110:\tfrom all to 10.0.0.0/8 lookup main\n" +
 		"200:\tfrom all fwmark 0x1 lookup main\n" +
-		"300:\tfrom all lookup 51820\n" +
+		"300:\tfrom 10.81.0.0/24 lookup 51820\n" +
 		"32766:\tfrom all lookup main\n"
-	egressRoute := "default dev wgcf scope link\n"
+	floor := "blackhole default metric 1000 \n"
+	egressRoute := "default dev wgcf scope link \n" + floor
 
 	tests := []struct {
 		name   string
@@ -204,10 +205,16 @@ func TestKernelReflects(t *testing.T) {
 		want   bool
 	}{
 		{"all present", fullRules, egressRoute, true},
-		{"egress rule flushed", strings.Replace(fullRules, "300:\tfrom all lookup 51820\n", "", 1), egressRoute, false},
+		{"egress rule flushed", strings.Replace(fullRules, "300:\tfrom 10.81.0.0/24 lookup 51820\n", "", 1), egressRoute, false},
 		{"direct rule flushed", strings.Replace(fullRules, "110:\tfrom all to 10.0.0.0/8 lookup main\n", "", 1), egressRoute, false},
-		{"default route gone", fullRules, "", false},
-		{"wrong egress iface", fullRules, "default dev eth0 scope link\n", false},
+		// A pass that stopped between the state file and the rule: the priority is
+		// taken, by the rule of the previous pool.
+		{"egress rule of another pool", strings.Replace(fullRules, "10.81.0.0/24", "10.82.0.0/24", 1), egressRoute, false},
+		{"egress rule into another table", strings.Replace(fullRules, "lookup 51820", "lookup main", 1), egressRoute, false},
+		{"floor gone", fullRules, "default dev wgcf scope link \n", false},
+		{"egress table empty", fullRules, "", false},
+		// The route through wgcf comes and goes with wgcf: EgressRouteReflects.
+		{"only the floor", fullRules, floor, true},
 		{"empty kernel", "", "", false},
 	}
 	for _, tc := range tests {
@@ -225,9 +232,9 @@ func TestKernelReflects(t *testing.T) {
 }
 
 // TestKernelReflectsLifelineOnly: a WARP exit with a lifeline pool but no
-// primary ClientCIDR still gets an egress default route from Render (Task 7
-// extended that condition) — KernelReflects must check for it rather than
-// short-circuiting to true just because ClientCIDR is unset.
+// primary ClientCIDR still gets the floor and an egress default route from Render —
+// both must be checked rather than short-circuiting to true just because ClientCIDR
+// is unset.
 func TestKernelReflectsLifelineOnly(t *testing.T) {
 	spec := domain.RoutingSpec{
 		EgressInterface: "wgcf",
@@ -235,14 +242,134 @@ func TestKernelReflectsLifelineOnly(t *testing.T) {
 	}
 	rulesWithLifeline := "0:\tfrom all lookup local\n" +
 		"200:\tfrom all fwmark 0x1 lookup main\n" +
-		"305:\tfrom all lookup 51820\n" +
+		"305:\tfrom 10.98.77.0/24 lookup 51820\n" +
 		"32766:\tfrom all lookup main\n"
 
 	if got := KernelReflects(spec, rulesWithLifeline, ""); got {
-		t.Error("lifeline-only spec with no default route in the egress table should NOT be reflected")
+		t.Error("lifeline-only spec with no floor in the egress table should NOT be reflected")
 	}
-	if got := KernelReflects(spec, rulesWithLifeline, "default dev wgcf scope link\n"); !got {
-		t.Error("lifeline-only spec with the default route present should be reflected")
+	if got := KernelReflects(spec, rulesWithLifeline, "blackhole default metric 1000 \n"); !got {
+		t.Error("lifeline-only spec with the floor present should be reflected")
+	}
+	if EgressRouteReflects(spec, "blackhole default metric 1000 \n") {
+		t.Error("lifeline-only spec with no route through wgcf should NOT read as routed")
+	}
+}
+
+func TestEgressRouteReflects(t *testing.T) {
+	const floor = "blackhole default metric 1000 \n"
+	pool := domain.RoutingSpec{EgressInterface: "wgcf", ClientCIDR: "10.81.0.0/24"}
+	reality := domain.RoutingSpec{EgressInterface: "wgcf", RealityEgressMark: 0x33}
+	for _, tc := range []struct {
+		name   string
+		spec   domain.RoutingSpec
+		routes string
+		want   bool
+	}{
+		{"through wgcf", pool, "default dev wgcf scope link \n" + floor, true},
+		{"default route gone", pool, floor, false},
+		{"wrong egress iface", pool, "default dev eth0 scope link \n" + floor, false},
+		{"a longer interface name", pool, "default dev wgcf2 scope link \n" + floor, false},
+		{"REALITY alone needs the route too", reality, floor, false},
+		{"nothing is sent to the table", domain.RoutingSpec{EgressInterface: "wgcf"}, "", true},
+		{"direct egress", domain.RoutingSpec{}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EgressRouteReflects(tc.spec, tc.routes); got != tc.want {
+				t.Errorf("EgressRouteReflects = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Nothing that needs wgcf may stand in front of what must hold without it.
+func TestRenderInstallsTheFloorThenTheRulesThenTheEgressRoute(t *testing.T) {
+	steps, err := Render(domain.RoutingSpec{EgressInterface: "wgcf", MasterIP: "203.0.113.1",
+		ClientCIDR: "10.81.0.0/24", LifelineCIDR: "10.98.77.0/24", RealityEgressMark: 0x33})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(steps[0].Argv, " "), "ip route replace blackhole default metric 1000 table 51820"; got != want {
+		t.Errorf("the first step is %q, want the floor %q", got, want)
+	}
+	first := indexOfArgvContains(steps, "wgcf")
+	for _, rule := range []string{"from 10.81.0.0/24 lookup 51820", "from 10.98.77.0/24 lookup 51820", "fwmark 0x33 lookup 51820"} {
+		if i := indexOfArgvContains(steps, rule); i < 0 || i > first {
+			t.Errorf("rule %q is step %d, behind step %d, which fails without wgcf", rule, i, first)
+		}
+	}
+	if last := strings.Join(steps[len(steps)-1].Argv, " "); last != "ip route replace default dev wgcf table 51820" {
+		t.Errorf("the last step is %q, want the route through wgcf", last)
+	}
+	for _, s := range PolicySteps(steps) {
+		if strings.Contains(strings.Join(s.Argv, " "), "wgcf") {
+			t.Errorf("%q needs wgcf and is not marked so", s.Argv)
+		}
+	}
+	if got := len(PolicySteps(steps)) + len(EgressRouteSteps(steps)); got != len(steps) {
+		t.Errorf("the two halves hold %d of %d steps", got, len(steps))
+	}
+}
+
+func TestPendingLeavesWhatTheKernelHolds(t *testing.T) {
+	const floor = "blackhole default metric 1000 \n"
+	const rules = "100:\tfrom all to 203.0.113.1 lookup main\n" +
+		"110:\tfrom all to 198.51.100.4 lookup main\n" +
+		"200:\tfrom all fwmark 0x1 lookup main\n" +
+		"300:\tfrom 10.81.0.0/24 lookup 51820\n"
+	steps, err := Render(warpSpec("198.51.100.4/32"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps = PolicySteps(steps)
+	for _, tc := range []struct {
+		name, rules, routes string
+		want                []string // the steps besides the floor, which is always restated
+	}{
+		{"everything there", rules, floor, nil},
+		{"the floor missing under a live route", rules, "default dev wgcf scope link \n", nil},
+		// Clients were on the uplink, and their flows remember its address.
+		{"an empty table", rules, "", []string{"conntrack -D"}},
+		{"the client rule missing", strings.Replace(rules, "300:", "299:", 1), floor,
+			[]string{"ip rule del pref 300", "ip rule add from 10.81.0.0/24 lookup 51820 pref 300", "conntrack -D"}},
+		{"a direct rule missing", strings.Replace(rules, "110:", "109:", 1), floor,
+			[]string{"ip rule del pref 110", "ip rule add to 198.51.100.4/32 lookup main pref 110"}},
+		{"a second rule at the priority", rules + "300:\tfrom 10.82.0.0/24 lookup 51820\n", floor,
+			[]string{"ip rule del pref 300", "ip rule add from 10.81.0.0/24 lookup 51820 pref 300", "conntrack -D"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Split(strings.TrimSpace(argvJoin(Pending(steps, tc.rules, tc.routes))), "\n")[1:]
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("pending = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := Pending(steps, "", ""); len(got) != len(steps) {
+		t.Errorf("an unreadable kernel left %d of %d steps", len(got), len(steps))
+	}
+}
+
+func TestEgressLeftovers(t *testing.T) {
+	for _, tc := range []struct {
+		name, rules, routes string
+		want                bool
+	}{
+		{"clean", "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n", "", false},
+		{"the client rule", "300:\tfrom 10.81.0.0/24 lookup 51820\n", "", true},
+		{"the lifeline rule", "305:\tfrom 10.98.77.0/24 lookup 51820\n", "", true},
+		{"the REALITY rule", "310:\tfrom all fwmark 0x33 lookup 51820\n", "", true},
+		{"the floor", "", "blackhole default metric 1000 \n", true},
+		// `lookup main` rules change nothing on an exit where everything is in main.
+		{"the master rule", "100:\tfrom all to 203.0.113.1 lookup main\n", "", false},
+		// Somebody else's: the table number is wg-quick's default as well.
+		{"another tool's rule and route", "300:\tfrom 172.17.0.0/16 lookup 99\n32764:\tnot from all fwmark 0xca6c lookup 51820\n",
+			"default dev vpn0 scope link \n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EgressLeftovers(tc.rules, tc.routes); got != tc.want {
+				t.Errorf("EgressLeftovers = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

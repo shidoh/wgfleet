@@ -155,9 +155,9 @@ func (c ControllerConfig) validateMasterFanout() []error {
 
 // ExitDirectRuleWarnings says when the direct rules every exit is rendered do not
 // fit under routing.MaxDirectCIDRs. Each takes its own ip-rule priority, and past
-// the cap they would walk into the fwmark rule — so routing.Render refuses the
-// whole set, and an exit whose egress is policy-routed runs without its routing,
-// on every pass, while the manifest that caused it loaded clean.
+// the cap they would walk into the fwmark rule — so an exit whose egress is
+// policy-routed leaves the rest out, sends that traffic through the egress and
+// reports Error on every pass, while the manifest that caused it loaded clean.
 //
 // Advisory, like ClientAWGTunnelWarnings, and NEVER folded into Validate. The
 // limit bites only policy-routed exits: routing.Render has nothing to render for
@@ -195,7 +195,7 @@ func ExitDirectRuleWarnings(c ControllerConfig) []string {
 		return nil
 	}
 	return []string{fmt.Sprintf("fleet: every exit is given %d direct rules, over the max of %d — "+
-		"an exit whose egress is policy-routed (WARP) cannot apply its routing: "+
+		"an exit whose egress is policy-routed (WARP) routes only the first ones direct and reports Error: "+
 		"%d from the base master's routing.direct_cidrs, %d management CIDRs (fleet.mgmt_subnet, or one per node's mgmt_addr without it) "+
 		"and %d for the other masters; shorten direct_cidrs, or declare fleet.mgmt_subnet",
 		total, routing.MaxDirectCIDRs, direct, mgmt, others)}
