@@ -361,23 +361,32 @@ func (p wgPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconcile.Ac
 	if err != nil {
 		return nil, err
 	}
-	actions := []reconcile.Action{file}
 	iface := ifaceName(p.path)
 	current, _ := os.ReadFile(p.path)
+	// The receipt covers the [Interface] section only. Peers are judged against the
+	// kernel below; what the device was created with is not readable back in full, so
+	// a bring-up that failed or never ran has to be remembered.
+	loaded := reconcile.NewConfigReceipt(p.path, []byte(wg.InterfaceSection(cfg)))
+	actions := []reconcile.Action{file}
 	restart := []reconcile.Action{
+		loaded.Before(file, "restart"),
 		// down is best-effort (the interface does not exist on the first run, and
 		// `awg-quick down` errors on a missing one).
 		reconcile.BestEffortExecAction("bring interface down (if up)", "awg-quick", "down", p.path),
-		reconcile.ExecAction("bring interface up with new config", "awg-quick", "up", p.path),
+		loaded.LoadedBy(reconcile.ExecAction("bring interface up with new config", "awg-quick", "up", p.path)),
 	}
 	switch {
 	case !p.isUp() && !file.Changes():
 		// Config unchanged but the interface is down (reboot, or a prior up failed):
 		// bring it up so reconcile converges to the running state, not just config.
-		return append(actions,
-			reconcile.ExecAction("bring interface up (interface was down)", "awg-quick", "up", p.path)), nil
+		return append(actions, loaded.LoadedBy(
+			reconcile.ExecAction("bring interface up (interface was down)", "awg-quick", "up", p.path))), nil
 	case !p.isUp():
-		return append(actions, restart...), nil
+		return restart, nil
+	case !loaded.Applied():
+		// The device still has the [Interface] section of an earlier config: the
+		// restart that was to replace it failed, or the pass ended before it.
+		return restart, nil
 	case file.Changes() && onlyEndpointsDiffer(string(current), cfg):
 		// Only a peer endpoint moved (exit-initiated AWG flow switched on or its
 		// port changed): set it on the running interface. A down/up here would drop
@@ -389,7 +398,7 @@ func (p wgPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconcile.Ac
 	case file.Changes() && wg.InterfaceSection(string(current)) != wg.InterfaceSection(cfg):
 		// S/H, the port, the MTU, the AmneziaWG generation: none of it can be set
 		// on a live device.
-		return append(actions, restart...), nil
+		return restart, nil
 	}
 	// The interface is up and its [Interface] section is what the spec asks for.
 	// What is left is peers, and peers are judged against the kernel on EVERY pass,
@@ -410,7 +419,7 @@ func (p wgPlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconcile.Ac
 	edits, rebuild := masterPeerEdits(iface, spec.Peers, live)
 	switch {
 	case rebuild:
-		return append(actions, restart...), nil
+		return restart, nil
 	case len(edits) > 0:
 		return append(actions, edits...), nil
 	}
@@ -829,7 +838,6 @@ func (p dnsPlanner) Plan(ctx context.Context, spec domain.NodeSpec) ([]reconcile
 				"sysctl", "-w", "net.ipv4.ip_nonlocal_bind=1"))
 		}
 	}
-	actions = append(actions, composeFile, cfgFile)
 
 	// Operator extra files (Custom.Files): include lists referenced from the
 	// overrides (e.g. a local denylist). Relative paths land next to config.yml.
@@ -837,34 +845,48 @@ func (p dnsPlanner) Plan(ctx context.Context, spec domain.NodeSpec) ([]reconcile
 	if err != nil {
 		return nil, err
 	}
-	configChanged := cfgFile.Changes()
+	// One restart loads the config and every include, so one receipt covers them all.
+	content := [][]byte{[]byte(cfg)}
+	for _, f := range dns.Custom.Files {
+		content = append(content, []byte(f.Path), []byte(f.Content))
+	}
+	loaded := reconcile.NewConfigReceipt(p.configPath, content...)
+	actions = append(actions, composeFile, loaded.Before(cfgFile, "restart"))
+	// stale: also a config an earlier pass wrote and never got blocky to load.
+	stale := cfgFile.Changes() || !loaded.Applied()
 	for _, fa := range extra {
-		actions = append(actions, fa)
-		configChanged = configChanged || fa.Changes()
+		actions = append(actions, loaded.Before(fa, "restart"))
+		stale = stale || fa.Changes()
 	}
 
+	composeApplied := reconcile.ComposeApplied(p.composePath, []byte(composeYAML))
 	switch {
-	case composeFile.Changes() || !reconcile.ComposeApplied(p.composePath, []byte(composeYAML)):
+	case composeFile.Changes() || !composeApplied:
 		// A compose-file change pulls the new definition on the same up -d.
 		// Also a file no `up -d` ever applied (killed mid-pass, image not pulled):
 		// the running containers may still be the previous definition.
-		actions = append(actions, reconcile.ComposeUpAction("bring blocky stack up", p.composePath, []byte(composeYAML)))
-		if configChanged && !composeFile.Changes() && p.isUp(ctx) {
+		up := reconcile.ComposeUpAction("bring blocky stack up", p.composePath, []byte(composeYAML))
+		if stale && (!composeFile.Changes() || composeApplied) && p.isUp(ctx) {
 			// An unchanged definition makes `up -d` a no-op for a running container,
 			// so it would not reread the config. A stopped one starts with it.
-			actions = append(actions, reconcile.ExecAction("restart resolver",
-				"docker", "compose", "-f", p.composePath, "restart", "blocky"))
+			actions = append(actions, up, loaded.LoadedBy(reconcile.ExecAction("restart resolver",
+				"docker", "compose", "-f", p.composePath, "restart", "blocky")))
+		} else {
+			actions = append(actions, loaded.LoadedBy(up))
 		}
-	case configChanged:
+	case stale && p.isUp(ctx):
 		// Config (or a mounted include) is a volume: restart blocky to reload.
-		actions = append(actions, reconcile.ExecAction("restart resolver",
-			"docker", "compose", "-f", p.composePath, "restart", "blocky"))
+		// Only a running container: compose restart leaves a stopped one stopped,
+		// and the case below brings it up instead.
+		actions = append(actions, loaded.LoadedBy(reconcile.ExecAction("restart resolver",
+			"docker", "compose", "-f", p.composePath, "restart", "blocky")))
 	case !p.isUp(ctx):
 		// Definition and config unchanged but the resolver is (partly) down — a
 		// crash, reboot, or a prior up that failed. Bring it up so the reconcile
 		// loop self-heals a dead blocky instead of leaving the node Degraded until
 		// the operator intervenes (the convergence guarantee must hold for DNS too).
-		actions = append(actions, reconcile.ComposeUpAction("bring blocky stack up (was down)", p.composePath, []byte(composeYAML)))
+		actions = append(actions, loaded.LoadedBy(
+			reconcile.ComposeUpAction("bring blocky stack up (was down)", p.composePath, []byte(composeYAML))))
 	default:
 		// Steady state: everything in place and running. Record a no-change so the
 		// engine doesn't see a perpetual exec "change" every pass.
