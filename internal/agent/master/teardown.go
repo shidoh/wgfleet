@@ -144,6 +144,7 @@ func (p masterTeardownPlanner) Plan(_ context.Context, _ domain.NodeSpec) ([]rec
 		// The migration's memory: attempts spent and whether this node was judged
 		// unfit. It is a verdict about a node that is going away.
 		{p.paths.NetnsMoveState, "namespace migration state"},
+		{p.paths.TierState, "exit tier state"},
 	}
 	// The applied-markers beside each ruleset. Wiping the ruleset and leaving its
 	// marker means a re-provision that renders byte-identical bytes finds a marker

@@ -95,37 +95,50 @@ func (p dnsPlanner) Plan(ctx context.Context, spec domain.NodeSpec) ([]reconcile
 			"allow binding the not-yet-present client gateway",
 			"sysctl", "-w", "net.ipv4.ip_nonlocal_bind=1"))
 	}
-	actions = append(actions, composeFile, cfgFile)
 
 	// Operator extra files (Custom.Files): include lists referenced from overrides.
 	extra, err := reconcile.ManagedFileActions(dns.Custom.Files, filepath.Dir(p.configPath))
 	if err != nil {
 		return nil, err
 	}
-	configChanged := cfgFile.Changes()
+	// One restart loads the config and every include, so one receipt covers them all.
+	content := [][]byte{[]byte(cfg)}
+	for _, f := range dns.Custom.Files {
+		content = append(content, []byte(f.Path), []byte(f.Content))
+	}
+	loaded := reconcile.NewConfigReceipt(p.configPath, content...)
+	actions = append(actions, composeFile, loaded.Before(cfgFile, "restart"))
+	// stale: also a config an earlier pass wrote and never got blocky to load.
+	stale := cfgFile.Changes() || !loaded.Applied()
 	for _, fa := range extra {
-		actions = append(actions, fa)
-		configChanged = configChanged || fa.Changes()
+		actions = append(actions, loaded.Before(fa, "restart"))
+		stale = stale || fa.Changes()
 	}
 
+	composeApplied := reconcile.ComposeApplied(p.composePath, []byte(composeYAML))
 	switch {
-	case composeFile.Changes() || !reconcile.ComposeApplied(p.composePath, []byte(composeYAML)):
+	case composeFile.Changes() || !composeApplied:
 		// Also a file no `up -d` ever applied (killed mid-pass, image not pulled):
 		// the running containers may still be the previous definition.
-		actions = append(actions, reconcile.ComposeUpAction("bring master blocky stack up", p.composePath, []byte(composeYAML)))
-		if configChanged && !composeFile.Changes() && p.isUp(ctx) {
+		up := reconcile.ComposeUpAction("bring master blocky stack up", p.composePath, []byte(composeYAML))
+		if stale && (!composeFile.Changes() || composeApplied) && p.isUp(ctx) {
 			// An unchanged definition makes `up -d` a no-op for a running container,
 			// so it would not reread the config. A stopped one starts with it.
-			actions = append(actions, reconcile.ExecAction("restart master resolver",
-				"docker", "compose", "-f", p.composePath, "restart", "blocky"))
+			actions = append(actions, up, loaded.LoadedBy(reconcile.ExecAction("restart master resolver",
+				"docker", "compose", "-f", p.composePath, "restart", "blocky")))
+		} else {
+			actions = append(actions, loaded.LoadedBy(up))
 		}
-	case configChanged:
+	case stale && p.isUp(ctx):
 		// Config (upstreams/conditional/blocking) changed: restart blocky to reload —
 		// it has no hot-reload for the resolver config (only `/lists/refresh` for lists).
-		actions = append(actions, reconcile.ExecAction("restart master resolver",
-			"docker", "compose", "-f", p.composePath, "restart", "blocky"))
+		// Only a running container: compose restart leaves a stopped one stopped,
+		// and the case below brings it up instead.
+		actions = append(actions, loaded.LoadedBy(reconcile.ExecAction("restart master resolver",
+			"docker", "compose", "-f", p.composePath, "restart", "blocky")))
 	case !p.isUp(ctx):
-		actions = append(actions, reconcile.ComposeUpAction("bring master blocky stack up (was down)", p.composePath, []byte(composeYAML)))
+		actions = append(actions, loaded.LoadedBy(
+			reconcile.ComposeUpAction("bring master blocky stack up (was down)", p.composePath, []byte(composeYAML))))
 	default:
 		actions = append(actions, reconcile.NoChangeAction("master dns filter", "resolver already up"))
 	}

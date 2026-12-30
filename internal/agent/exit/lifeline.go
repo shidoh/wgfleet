@@ -117,6 +117,11 @@ func (p lifelinePlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconc
 		return nil, err
 	}
 	actions := []reconcile.Action{file}
+	loaded := reconcile.NewConfigReceipt(p.confPath, []byte(wg.InterfaceSection(cfg)))
+	bounce := func(why string) []reconcile.Action {
+		return append([]reconcile.Action{loaded.Before(file, "restart")},
+			p.applyActions(ls.ResolvedBackend(), loaded, why)...)
+	}
 
 	name := wgiface.Name(p.confPath)
 	peersMatch, _ := wgiface.ServesPeers(name, ls.Clients, p.ifacePeers)
@@ -125,21 +130,24 @@ func (p lifelinePlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconc
 	// is a fair price for an interface-level change and a bad one for adding a
 	// credential — worse here than on the master, because the people on the lifeline
 	// are on it precisely because their normal path is already gone.
-	if (file.Changes() || !peersMatch) && p.isUp() {
+	// Not on a device whose [Interface] section was never loaded: that one needs the
+	// bounce whatever its peers are.
+	if (file.Changes() || !peersMatch) && p.isUp() && loaded.Applied() {
 		if delta := wgiface.PeerDelta(name, ls.Clients, prevCfg, cfg, p.ifacePeers); delta != nil {
 			// Peer edits are NOT best-effort: a failed one aborts the pass, so the
 			// clear never runs and whatever the last deferral said still stands.
 			return append(append(actions, delta...), p.clearDeferred()), nil
 		}
 	}
-	backend := ls.ResolvedBackend()
 	switch {
 	case file.Changes():
-		return append(actions, p.applyActions(backend, "config changed")...), nil
+		return bounce("config changed"), nil
 	case !p.isUp():
-		return append(actions, p.applyActions(backend, "interface was down")...), nil
+		return bounce("interface was down"), nil
+	case !loaded.Applied():
+		return bounce("the config on disk was never loaded"), nil
 	case !peersMatch:
-		return append(actions, p.applyActions(backend, "live peers do not match the spec")...), nil
+		return bounce("live peers do not match the spec"), nil
 	}
 	// Converged: interface up, config on disk, live peers equal to the spec. Only
 	// here is it true that there is nothing left undone, so only here is the marker
@@ -161,9 +169,14 @@ func (p lifelinePlanner) Plan(_ context.Context, spec domain.NodeSpec) ([]reconc
 // `ip link show` — all the health check can see once the marker is gone — says
 // green. Clearing the marker up front disarmed the one signal that reports this,
 // in the pass that most needed it.
-func (p lifelinePlanner) applyActions(backend domain.ClientWGBackend, why string) []reconcile.Action {
+//
+// loaded is what makes the next pass try again: once a bounce has failed, the file
+// is current, the interface is up and the peers may match, so nothing else says
+// that the device still has its old [Interface] section.
+func (p lifelinePlanner) applyActions(backend domain.ClientWGBackend, loaded reconcile.ConfigReceipt, why string) []reconcile.Action {
 	d := p.deferral()
-	up := wgiface.QuickAction(backend, "up", p.confPath, false, "bring the lifeline interface up: "+why)
+	up := loaded.LoadedBy(
+		wgiface.QuickAction(backend, "up", p.confPath, false, "bring the lifeline interface up: "+why))
 	return []reconcile.Action{
 		d.Arm("the last attempt to apply the reserve interface did not complete: " + why),
 		wgiface.QuickAction(backend, "down", p.confPath, true, "bring the lifeline interface down (if up): "+why),

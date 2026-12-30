@@ -84,6 +84,27 @@ func applyLifeline(t *testing.T, p lifelinePlanner, spec domain.NodeSpec) {
 	_, _ = eng.Reconcile(context.Background(), spec, reconcile.ModeApply)
 }
 
+// convergeLifeline is applyLifeline on a node where awg-quick works. A pass whose
+// bring-up failed is NOT converged, so a test about the passes after a good one
+// starts here.
+func convergeLifeline(t *testing.T, p lifelinePlanner, spec domain.NodeSpec) {
+	t.Helper()
+	withWorkingAWGQuick(t)
+	applyLifeline(t, p, spec)
+	if _, err := os.Stat(p.confPath + ".deferred"); !os.IsNotExist(err) {
+		t.Fatalf("setup: the bring-up did not succeed (err=%v)", err)
+	}
+}
+
+func withWorkingAWGQuick(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "awg-quick"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+}
+
 // An exit without a lifeline and without a config file has nothing to say. Most
 // exits are in this state, and a planner that reported work every pass would make
 // the plan output useless for the exits that do carry one.
@@ -211,7 +232,7 @@ func TestLifelineRendersTheReserveInterface(t *testing.T) {
 func TestLifelineAddingAPeerPatchesInsteadOfBouncing(t *testing.T) {
 	p := lifelinePlannerFor(t, true)
 	alice := lifelinePeer(t, "alice", "10.98.77.7/32")
-	applyLifeline(t, p, lifelineNodeSpec(alice))
+	convergeLifeline(t, p, lifelineNodeSpec(alice))
 	p.ifacePeers = func(string) ([]string, error) { return []string{alice.PublicKey}, nil }
 
 	bob := lifelinePeer(t, "bob", "10.98.77.9/32")
@@ -233,7 +254,7 @@ func TestLifelineRemovingAPeerPatchesInsteadOfBouncing(t *testing.T) {
 	p := lifelinePlannerFor(t, true)
 	alice := lifelinePeer(t, "alice", "10.98.77.7/32")
 	bob := lifelinePeer(t, "bob", "10.98.77.9/32")
-	applyLifeline(t, p, lifelineNodeSpec(alice, bob))
+	convergeLifeline(t, p, lifelineNodeSpec(alice, bob))
 	p.ifacePeers = func(string) ([]string, error) { return []string{alice.PublicKey, bob.PublicKey}, nil }
 
 	got := planDump(mustLifelinePlan(t, p, lifelineNodeSpec(alice)))
@@ -250,10 +271,7 @@ func TestLifelineSecondPassIsNoChange(t *testing.T) {
 	p := lifelinePlannerFor(t, true)
 	alice := lifelinePeer(t, "alice", "10.98.77.7/32")
 	spec := lifelineNodeSpec(alice)
-	applyLifeline(t, p, spec)
-	// awg-quick cannot run on a dev box, so the bring-up "failed" and left its
-	// marker behind. Stand in for the success the next pass would have had.
-	_ = os.Remove(p.confPath + ".deferred")
+	convergeLifeline(t, p, spec)
 	p.ifacePeers = func(string) ([]string, error) { return []string{alice.PublicKey}, nil }
 
 	for _, a := range mustLifelinePlan(t, p, spec) {
@@ -347,6 +365,7 @@ func TestLifelineClearsTheDeferralOnceItHasConverged(t *testing.T) {
 	p := lifelinePlannerFor(t, false)
 	alice := lifelinePeer(t, "alice", "10.98.77.7/32")
 	spec := lifelineNodeSpec(alice)
+	convergeLifeline(t, p, spec)
 	keyless := p
 	keyless.privateKey = ""
 	applyActions(t, mustLifelinePlan(t, keyless, spec))
@@ -354,9 +373,7 @@ func TestLifelineClearsTheDeferralOnceItHasConverged(t *testing.T) {
 		t.Fatalf("setup: no deferral was recorded: %v", err)
 	}
 
-	applyLifeline(t, p, spec)
-	// awg-quick cannot run here, so stand in for the bring-up having worked: the
-	// interface is up and serving the spec's peers.
+	// The interface is up and serving the spec's peers.
 	converged := p
 	converged.up = func(string) bool { return true }
 	converged.ifacePeers = func(string) ([]string, error) { return []string{alice.PublicKey}, nil }

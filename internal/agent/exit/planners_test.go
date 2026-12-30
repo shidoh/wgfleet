@@ -354,8 +354,8 @@ func TestWGInterfaceEnsureUpWhenDown(t *testing.T) {
 	paths := testPaths(t)
 	spec, priv := exitSpec(t)
 
-	// Write the config once (apply; the awg-quick exec fails on a dev box but the
-	// FileAction runs first), so on the next plan the config is unchanged.
+	// Raise the interface once, so on the next plan the config is unchanged.
+	withWorkingAWGQuick(t)
 	eng := reconcile.NewEngine(nil, wgPlanner{path: paths.WGConf, privateKey: priv, up: func(string) bool { return false }})
 	_, _ = eng.Reconcile(context.Background(), spec, reconcile.ModeApply)
 

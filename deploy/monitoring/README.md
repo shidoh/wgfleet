@@ -267,7 +267,7 @@ refresh (`as_blacklist_feed`):
 | `wgfleet_agent_awg_exit_heard_age_seconds` | `exit` | seconds since the exit's last knock; absent while not heard. Master-only |
 | `wgfleet_agent_awg_gate_drops_total` | `exit` | packets the master's gate held back from a new flow because the exit had not knocked yet. Master-only |
 | `wgfleet_agent_reserve_tier_active` | — | 1 when wg-best routes to the second-choice (reserve) exit tier instead of the primary one (master-only) |
-| `wgfleet_agent_standby_tier_usable` / `_total` | — | members of the INACTIVE tier the last warm probe found usable, out of those it could sample (master-only) |
+| `wgfleet_agent_standby_tier_usable` / `_total` | — | members of the idle reserve tier the last warm probe found usable, out of those with a result under 5 minutes old (master-only). Both are 0 while the reserve carries traffic: `exit_held_out` covers it then |
 | `wgfleet_agent_standby_tier_member_usable` | `exit` | 1 when the last warm probe reached the internet through this member of the INACTIVE tier, 0 when it did not (master-only). The tally above cannot be acted on — one dead reserve exit hides inside "2 of 3"; this names it. **Absent means never sampled** |
 | `wgfleet_agent_standby_transport_usable` | `exit,transport` | 1 when this exit's INACTIVE transport — the one an operator would switch it onto — reached the internet on the last probe, 0 when it did not (master-only). **Absent means never measured**, which is not the same as healthy |
 | `wgfleet_agent_reality_bridge_connected` | `master` | 1 when the exit's REALITY bridge holds a connection to this master's portal, 0 when it holds none (exit-only, exit-initiated REALITY). **Absent outside the mode** |

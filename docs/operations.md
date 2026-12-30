@@ -55,7 +55,7 @@ Why an exit is not carrying — the badge on its card and on its node page:
 |---|---|
 | **out of rotation `12m` · probes `0/3`** | The master's own multi-destination probe judged this tunnel unusable and pulled the exit out of the load balancer `12m` ago; the last pass reached 0 of the 3 destinations it sampled. The first exit a pass samples is asked twice before it is pulled out; a pass that answers on the second ask logs `exit failed one probe and answered the re-ask` and keeps the exit. |
 | **check failed · paused** | Shown in **CARRYING**, not under NOT CARRYING: a member of the carrying tier whose last load-balancer health check failed. It carries no traffic until the next check passes, so its link stops animating, but it has not left the tier. Several failed probes in a row turn this into **out of rotation**. |
-| **no usable path · probes `0/3`** | A member of the idle reserve tier the last warm probe could not reach the internet through. It carries nothing today, so this is not an outage — it means failing over to it would restore nothing. |
+| **no usable path · probes `0/3`** | A member of the idle reserve tier the last warm probe could not reach the internet through. It carries nothing today, so this is not an outage. While every reserve exit is like this the master does not fail over: that would restore nothing. |
 | no badge | Nobody judged this exit: it is carrying, or it sits behind the member the reserve scan stopped at. Absent evidence, not evidence of health. |
 
 **Ready** next to **out of rotation** is not a contradiction: the state pill reports
@@ -706,6 +706,26 @@ port. Missing host metrics are alarmed on the scrape target (30 m), not by the
 node's own state — a node the agent cannot reach at all is exactly the case its
 own report cannot cover.
 
+## Failover to the reserve exits
+
+A master with `reserve_exits` probes its exits every pass (30 s) and moves clients between the two tiers on its own. Each move reloads mihomo.
+
+| Move | When |
+|---|---|
+| Primary → reserve | Two passes in a row found no usable primary exit. No other delay. It does not move while the last probes, up to 5 minutes old, found every reserve exit unusable; a reserve it could not probe does not stop the move. |
+| Reserve → primary | Four passes in a row found a usable primary exit, and the reserve has carried traffic for the hold: 10 minutes. |
+| Reserve → primary, no hold | As above, but two passes in a row found no usable reserve exit. |
+
+Two passes is the minimum: a dead exit takes 6 s to answer and a pass probes for at most 20 s, so a tier of many dead exits takes longer to judge.
+
+When the primary fails again within an hour of a return, the next hold doubles: 20, 40, then 60 minutes at most. A primary that carries traffic for an hour brings it back to 10.
+
+An unreachable mihomo API changes nothing: clients stay where they are.
+
+**Agent restart.** The tier, the time of the last move and the hold are kept in `/var/lib/wgfleet/exit-tier.json`, so an upgrade, a crash or a reboot neither moves clients nor shortens the hold. The file appears with the first failover. If it is missing, damaged or names only exits that have left that tier, the agent starts on the primary with no hold. To send clients back to the primary by hand, stop the agent, delete the file and start the agent; if the primary is still dead, it fails over again after two passes.
+
+Agent journal: `exit tier switched` (with the reason and `next_return_hold`), `return to the primary tier waits for the hold`, `primary tier unusable, but so is the reserve`, `exit tier restored from the previous run`.
+
 ## Node lifecycle & health
 
 > **A client's `ping` does not test the exit path.** ICMP is neither TCP nor UDP,
@@ -839,11 +859,16 @@ prepare-node.sh --upgrade-awg
 
 That installs `amneziawg-dkms` and `amneziawg-tools` together, then reloads the
 module, which deletes every AmneziaWG interface on the node. The agent rebuilds
-them on its next pass, a few seconds of loss. By hand:
+them on its next pass, a few seconds of loss. The loaded module is removed only
+when a module for the running kernel is on disk. If the build fails, the command
+stops with the old module still loaded and the tunnels up; fix the cause and run
+it again, and it retries the build. If the new module is built but does not load,
+the tunnels are down and the error lists the commands to run. By hand:
 
 ```bash
 apt-get update
 apt-get install -y --allow-change-held-packages amneziawg-dkms amneziawg-tools
+modinfo -F srcversion amneziawg               # prints nothing or fails: stop, there is no module to load
 modprobe -r amneziawg && modprobe amneziawg   # or reboot
 modinfo -F version amneziawg                  # 3.1.… for the current line
 ```

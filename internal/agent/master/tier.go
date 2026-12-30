@@ -3,13 +3,14 @@ package master
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"time"
 )
 
 // Tier-selection defaults. Deliberately asymmetric: leaving the primary tier is
-// cheap to get wrong (the reserve is presumed usable), coming back is expensive
-// (returning to a still-broken primary re-breaks every client), so recovery
-// demands more consecutive evidence than failure does.
+// cheap to get wrong (a reserve known to be dead is never chosen), coming back is
+// expensive (returning to a still-broken primary re-breaks every client), so
+// recovery demands more consecutive evidence than failure does.
 const (
 	// defaultTierFailStreak is how many consecutive passes must find the primary
 	// tier unusable before failing over.
@@ -17,12 +18,25 @@ const (
 	// defaultTierRecoverStreak is how many consecutive passes must find it usable
 	// again before failing back.
 	defaultTierRecoverStreak = 4
-	// defaultTierMinHold is the minimum time between flips. The hard floor on churn:
-	// each flip rewrites config.yaml and reloads mihomo, and a reload resets every
-	// group's health state — so a flapping exit could otherwise drive a feedback loop
-	// where instability causes reloads and reloads deepen instability (without it
-	// a sick fleet can reload mihomo dozens of times a day).
+	// defaultTierMinHold is how long the reserve carries traffic before clients go
+	// back to a recovered primary. The floor on churn: each flip rewrites config.yaml
+	// and reloads mihomo, and a reload resets every group's health state — so a
+	// flapping exit could otherwise drive a feedback loop where instability causes
+	// reloads and reloads deepen instability (without it a sick fleet can reload
+	// mihomo dozens of times a day).
+	//
+	// It gates that one direction only. A hold on the way OUT of a dead tier buys
+	// fewer reloads with an outage for every client.
 	defaultTierMinHold = 10 * time.Minute
+	// defaultTierMaxHold caps the hold, which doubles each time the primary fails
+	// again soon after a return (a block that client traffic sets off does exactly
+	// that). "Soon" is this same hour: a primary that has carried traffic for as long
+	// as the longest hold has proven itself, and the next hold is the short one again.
+	defaultTierMaxHold = time.Hour
+	// defaultReserveFresh is how long a probe of a reserve member counts as knowledge
+	// about it. Several warm sweeps long, because dead members eat the probing budget
+	// and a sweep then reaches only two or so of them.
+	defaultReserveFresh = 5 * time.Minute
 	// defaultMinReachable is how many probe destinations a member must reach to
 	// count as usable. Above 1 on purpose: a member that answers exactly one
 	// destination is the signature of a destination-scoped block, not of health.
@@ -43,9 +57,9 @@ const (
 	//     the exact moment failover needs it — latency added precisely when it
 	//     hurts. A warm standby that is only warm on paper is not a standby.
 	//
-	// Probing the inactive tier fixes both and, as a bonus, is the only source of
-	// health data about the tier we would fail over TO — without it that decision
-	// is made blind.
+	// Probing the inactive tier fixes both and is the only source of health data
+	// about the tier we would fail over TO: a reserve found dead is not failed over
+	// to (see reserveKnownDead).
 	defaultWarmEvery = 2
 	// defaultStandbyEvery is how often (in reconcile passes) the STANDBY TRANSPORTS
 	// are probed — the inactive half of a dual-transport exit (ADR-0025), which is
@@ -93,6 +107,13 @@ type holdRecord struct {
 	since     time.Time
 }
 
+// memberSample is the last probe result of one tier member, and when it was taken.
+type memberSample struct {
+	reachable int
+	probed    int
+	at        time.Time
+}
+
 // ExitVerdict is the master's own judgement on one exit of the tier that carries
 // traffic — the cause behind an exit vanishing from the load balancer, in the
 // three facts an operator asks for in that order: is it out, on what evidence,
@@ -127,6 +148,8 @@ type TierSelector struct {
 	failStreak    int
 	recoverStreak int
 	minHold       time.Duration
+	maxHold       time.Duration
+	reserveFresh  time.Duration
 	minReachable  int
 	warmEvery     int
 	holdRecover   int
@@ -136,9 +159,15 @@ type TierSelector struct {
 	// substance of that verdict. They are re-probed EVERY pass — see tierUsable for
 	// why that is the whole fix and not a detail.
 	heldOut map[string]holdRecord
+	// samples is the last probe result of every member of either tier. Unlike
+	// heldOut it is evidence, not a verdict, and it covers the idle reserve too.
+	samples map[string]memberSample
 	// inRotation is the tier whose members wg-best actually routes through, as of
 	// the last decision. Kept so Rotation() can answer without probing.
 	inRotation []string
+	// idleReserve is the reserve tier while it carries no traffic, else empty: what
+	// the Standby* readings are about.
+	idleReserve []string
 	// standbyTransport is the last verdict per standby-transport proxy: can it
 	// reach enough destinations. Absent ⇒ never sampled.
 	standbyTransport map[string]bool
@@ -146,20 +175,18 @@ type TierSelector struct {
 
 	// state carried across reconcile passes
 	reserveActive bool
-	consecFail    int
-	consecOK      int
+	consecFail    int // passes in a row that found the primary tier unusable
+	consecOK      int // passes in a row that found it usable
+	reserveFail   int // passes in a row that found the ACTIVE reserve unusable
 	lastFlip      time.Time
+	repeats       int // failovers that came soon after a return; see returnHold
 	pass          int
-	// standbyUsable/standbyTotal are the last warm-probe result for the INACTIVE
-	// tier: how many of its members could reach enough destinations. Without this
-	// the failover decision is one-sided — we would know the active tier is dying
-	// but nothing about the tier we are about to move every client onto.
-	standbyUsable int
-	standbyTotal  int
-	// standbyMember is the same warm probe kept PER MEMBER. The tally above cannot
-	// be acted on: one dead reserve exit hides inside "2 of 3 usable", so nothing
-	// alerts and nothing names it until the last one dies too.
-	standbyMember map[string]ExitVerdict
+	// reserveFirst gives the reserve the probing budget before the primary; see
+	// probeTiers.
+	reserveFirst bool
+
+	// state is where the decision survives a restart of the agent; see tierState.
+	state tierState
 }
 
 func NewTierSelector(log *slog.Logger) *TierSelector {
@@ -168,20 +195,30 @@ func NewTierSelector(log *slog.Logger) *TierSelector {
 		failStreak:    defaultTierFailStreak,
 		recoverStreak: defaultTierRecoverStreak,
 		minHold:       defaultTierMinHold,
+		maxHold:       defaultTierMaxHold,
+		reserveFresh:  defaultReserveFresh,
 		minReachable:  defaultMinReachable,
 		warmEvery:     defaultWarmEvery,
 		holdRecover:   defaultHoldRecover,
 		standbyEvery:  defaultStandbyEvery,
 		now:           time.Now,
 		heldOut:       map[string]holdRecord{},
+		samples:       map[string]memberSample{},
 	}
 }
 
-// StandbyHealth reports the last warm-probe result for the inactive tier: how many
-// of its members were usable, out of how many were probed. total == 0 means it has
-// not been sampled yet.
+// StandbyHealth reports what the warm probe knows about the idle reserve tier: how
+// many of its members were usable, out of how many have a fresh result. total == 0
+// means it has not been sampled, or that it is not idle: a reserve that carries
+// traffic is judged like any active tier and reported by Rotation().
 func (s *TierSelector) StandbyHealth() (usable, total int) {
-	return s.standbyUsable, s.standbyTotal
+	for _, ok := range s.StandbyMemberHealth() {
+		total++
+		if ok {
+			usable++
+		}
+	}
+	return usable, total
 }
 
 // ReserveIsActive reads the last tier decision. It takes no decision and runs no
@@ -228,7 +265,7 @@ func (s *TierSelector) ProbeStandbyTransports(ctx context.Context, probe memberP
 		if err != nil {
 			continue // blind: keep whatever we last knew rather than inventing a failure
 		}
-		usable := total > 0 && ok >= min(s.minReachable, total)
+		usable := s.reaches(ok, total)
 		if was, seen := s.standbyTransport[m]; s.log != nil && (!seen || was != usable) {
 			// Logged as "proxy", not "exit": a standby's proxy name always carries the
 			// transport suffix, so calling it an exit prints a node that does not exist.
@@ -296,51 +333,74 @@ func (s *TierSelector) RotationVerdicts() map[string]ExitVerdict {
 	return out
 }
 
-// warmStandby probes the currently INACTIVE tier so its tunnels stay established
-// and its health is known. Its result never feeds the tier decision — that would
-// couple "should we leave the active tier" to the standby's condition, which is a
-// different question — but it is logged and exposed via StandbyHealth.
+// warmStandby probes every member of the idle reserve so its tunnels stay
+// established and its health is known. A dead reserve never pushes clients off the
+// primary; it only stops a failover that would land them on it.
+//
+// The members sampled longest ago go first: a dead one costs a whole timeout, so a
+// sweep may run out of budget, and a fixed order would never reach the last ones.
 func (s *TierSelector) warmStandby(ctx context.Context, probe memberProbe, members []string) {
-	if len(members) == 0 || s.warmEvery <= 0 || s.pass%s.warmEvery != 0 {
-		return
-	}
-	usable, total := 0, 0
-	// Rebuilt from this sweep, not merged into the old map: a member that has left
-	// the reserve tier must stop being reported rather than freeze at its last
-	// verdict, the same rule ProbeStandbyTransports follows.
-	perMember := make(map[string]ExitVerdict, len(members))
-	for _, m := range members {
-		ok, probed, err := probe(ctx, m)
-		if err != nil {
-			continue // blind sample; leave it out of the tally entirely
+	order := slices.Clone(members)
+	slices.SortStableFunc(order, func(a, b string) int {
+		return s.samples[a].at.Compare(s.samples[b].at)
+	})
+	for _, m := range order {
+		if ok, total, err := probe(ctx, m); err == nil {
+			s.record(m, ok, total)
 		}
-		total++
-		// HeldOut stays false on purpose. This member is in no rotation, so there is
-		// no rotation to be held out of; what we have is evidence, not a verdict.
-		perMember[m] = ExitVerdict{Reachable: ok, Probed: probed}
-		if probed > 0 && ok >= min(s.minReachable, probed) {
-			usable++
-		}
+		// A blind sample leaves the last result standing until it is stale.
 	}
-	s.standbyUsable, s.standbyTotal = usable, total
-	s.standbyMember = perMember
-	if usable == 0 && total > 0 && s.log != nil {
-		// Worth a warning on its own: it means a failover right now would land every
-		// client on a tier that cannot reach the internet.
-		s.log.Warn("standby tier has no usable member", "probed", total)
+	if s.log != nil && s.reserveKnownDead(members) {
+		// Worth a warning on its own: there is nowhere to go if the primary fails.
+		s.log.Warn("standby tier has no usable member", "members", len(members))
 	}
 }
 
+// record keeps the last probe result of a member.
+func (s *TierSelector) record(member string, ok, total int) {
+	s.samples[member] = memberSample{reachable: ok, probed: total, at: s.now()}
+}
+
+// freshSample is the member's last probe result, if recent enough to act on.
+func (s *TierSelector) freshSample(member string) (memberSample, bool) {
+	r, ok := s.samples[member]
+	return r, ok && s.now().Sub(r.at) <= s.reserveFresh
+}
+
+// reserveKnownDead reports whether every member of the reserve has a fresh probe
+// result and none of them is usable. One member nobody could ask is enough to say
+// no: it is unknown, not down, and an unknown reserve beats a dead primary.
+func (s *TierSelector) reserveKnownDead(reserve []string) bool {
+	for _, m := range reserve {
+		if r, fresh := s.freshSample(m); !fresh || s.reaches(r.reachable, r.probed) {
+			return false
+		}
+	}
+	return len(reserve) > 0
+}
+
+// reserveKnownUsable reports whether a fresh result shows a usable reserve member.
+func (s *TierSelector) reserveKnownUsable(reserve []string) bool {
+	return slices.ContainsFunc(reserve, func(m string) bool {
+		r, fresh := s.freshSample(m)
+		return fresh && s.reaches(r.reachable, r.probed)
+	})
+}
+
 // StandbyVerdicts reports the last warm-probe result for each member of the idle
-// tier, by name. Empty before the first warm sweep; a member absent from it was
-// not sampled, which is not the same as healthy.
+// reserve, by name. A member absent from it has no fresh result, which is not the
+// same as healthy; it is empty while the reserve carries traffic.
 //
 // It is what turns "the standby tier is 2 of 3 usable" — a number nobody can act
 // on — into an exit an operator can go and look at.
 func (s *TierSelector) StandbyVerdicts() map[string]ExitVerdict {
-	out := make(map[string]ExitVerdict, len(s.standbyMember))
-	for k, v := range s.standbyMember {
-		out[k] = v
+	out := make(map[string]ExitVerdict, len(s.idleReserve))
+	for _, m := range s.idleReserve {
+		if r, fresh := s.freshSample(m); fresh {
+			// HeldOut stays false on purpose. This member is in no rotation, so there is
+			// no rotation to be held out of; what we have is evidence, not a verdict.
+			out[m] = ExitVerdict{Reachable: r.reachable, Probed: r.probed}
+		}
 	}
 	return out
 }
@@ -348,9 +408,10 @@ func (s *TierSelector) StandbyVerdicts() map[string]ExitVerdict {
 // StandbyMemberHealth is StandbyVerdicts reduced to the pass/fail the metric and
 // the alert read: did this member reach enough destinations to count as usable.
 func (s *TierSelector) StandbyMemberHealth() map[string]bool {
-	out := make(map[string]bool, len(s.standbyMember))
-	for k, v := range s.standbyMember {
-		out[k] = v.Probed > 0 && v.Reachable >= min(s.minReachable, v.Probed)
+	verdicts := s.StandbyVerdicts()
+	out := make(map[string]bool, len(verdicts))
+	for m, v := range verdicts {
+		out[m] = s.reaches(v.Reachable, v.Probed)
 	}
 	return out
 }
@@ -360,21 +421,24 @@ func (s *TierSelector) StandbyMemberHealth() map[string]bool {
 // nowhere to fail over to, so probing would burn API calls for no decision.
 func (s *TierSelector) ReserveActive(ctx context.Context, probe memberProbe, primary, reserve []string) (active bool) {
 	s.pass++
+	if s.pass == 1 {
+		s.restoreState(primary, reserve)
+	}
 	s.forgetDeparted(primary, reserve)
 	// Record which tier this decision puts in front of client traffic, at whichever
 	// of the several exits below we leave by. Rotation() then answers without
 	// probing — a metrics read must never burn Clash API calls or move hysteresis.
 	defer func() {
+		s.inRotation, s.idleReserve = primary, reserve
 		if active {
-			s.inRotation = reserve
-			return
+			s.inRotation, s.idleReserve = reserve, nil
 		}
-		s.inRotation = primary
+		s.saveState()
 	}()
 	if len(reserve) == 0 {
 		// Nowhere to fail over to. Reset the streaks so a reserve tier added later
 		// starts from a clean slate rather than inheriting a stale count.
-		s.consecFail, s.consecOK = 0, 0
+		s.consecFail, s.consecOK, s.reserveFail = 0, 0, 0
 		s.reserveActive = false
 		return false
 	}
@@ -385,29 +449,18 @@ func (s *TierSelector) ReserveActive(ctx context.Context, probe memberProbe, pri
 		// This must report the RESERVE, not the primary. wgBestGroups falls back to
 		// whatever tier is non-empty, so an empty primary already puts live traffic on
 		// the reserve; returning false here would make the selector's own view of
-		// where traffic goes disagree with what it just rendered. That divergence is
-		// not cosmetic — warmStandby uses it to pick which tier to keep warm, so the
-		// selector would warm the tier that is actually carrying traffic and leave the
-		// idle one to go cold, i.e. exactly backwards.
+		// where traffic goes disagree with what it just rendered, and the reserve would
+		// be probed and reported as an idle tier while it carries every client.
 		//
 		// Streaks reset because there is no primary health signal to accumulate; when
 		// primary members return, the normal recovery streak governs the way back.
 		s.consecFail, s.consecOK = 0, 0
 		s.reserveActive = true
+		s.checkActiveReserve(ctx, probe, reserve)
 		return true
 	}
 
-	// Keep the reserve tier warm while it is idle. The flat group leaves its proxies
-	// in no group, so nothing else ever dials them (see defaultWarmEvery). Only when
-	// the reserve is INACTIVE: once it is carrying traffic it is warm by definition,
-	// and the primary is then probed every pass anyway as the recovery check.
-	if !s.reserveActive {
-		defer func() { s.warmStandby(ctx, probe, reserve) }()
-	}
-
-	// Which tier's health decides the next move: while on reserve we are asking
-	// "can we go home yet?", so we probe the primary either way.
-	usable, known := s.tierUsable(ctx, probe, primary)
+	usable, known := s.probeTiers(ctx, probe, primary, reserve)
 	if !known {
 		// Unreachable API: hold the current decision. Flipping on a blind sample is
 		// how a control-plane hiccup turns into a data-plane outage.
@@ -423,34 +476,90 @@ func (s *TierSelector) ReserveActive(ctx context.Context, probe memberProbe, pri
 	}
 	if s.log != nil {
 		s.log.Debug("tier decision", "primary_usable", usable, "reserve_active", s.reserveActive,
-			"consec_fail", s.consecFail, "consec_ok", s.consecOK, "held_out", len(s.heldOut))
+			"consec_fail", s.consecFail, "consec_ok", s.consecOK, "reserve_fail", s.reserveFail,
+			"held_out", len(s.heldOut))
 	}
 
 	switch {
 	case !s.reserveActive && s.consecFail >= s.failStreak:
-		s.flip(true, "primary tier unusable")
+		s.failOver(reserve)
 	case s.reserveActive && s.consecOK >= s.recoverStreak:
-		s.flip(false, "primary tier recovered")
+		s.failBack(reserve)
 	}
 	return s.reserveActive
 }
 
-// flip changes tiers unless the minimum hold since the last flip has not elapsed.
-func (s *TierSelector) flip(toReserve bool, why string) {
-	if !s.lastFlip.IsZero() && s.now().Sub(s.lastFlip) < s.minHold {
-		if s.log != nil {
-			s.log.Info("tier flip suppressed by min-hold",
-				"want_reserve", toReserve, "why", why,
-				"since_last_flip", s.now().Sub(s.lastFlip).Truncate(time.Second),
-				"min_hold", s.minHold)
+// probeTiers takes this pass's samples of both tiers and returns the verdict on the
+// primary, whose health decides the next move from either side: "must we leave" or
+// "can we go home yet". The active reserve is checked every pass like any tier that
+// carries traffic, the idle one is swept on the warm cadence.
+//
+// Both share one budget, and a dead tier can spend all of it before the other gets
+// a single sample. Always in the same order, the second tier would stay unknown for
+// as long as the first is dead — a recovered primary never noticed behind a dead
+// reserve. So a tier that got nothing goes first next time.
+func (s *TierSelector) probeTiers(ctx context.Context, probe memberProbe, primary, reserve []string) (usable, known bool) {
+	samples := 0
+	counted := func(ctx context.Context, name string) (int, int, error) {
+		ok, total, err := probe(ctx, name)
+		if err == nil {
+			samples++
 		}
-		return
+		return ok, total, err
 	}
-	s.reserveActive = toReserve
-	s.lastFlip = s.now()
-	s.consecFail, s.consecOK = 0, 0
-	if s.log != nil {
-		s.log.Warn("exit tier switched", "reserve_active", toReserve, "why", why)
+	checkPrimary := func() { usable, known = s.tierUsable(ctx, counted, primary) }
+	if !s.reserveActive && !s.sweepDue() {
+		checkPrimary()
+		return usable, known
+	}
+	checkReserve := func() {
+		if s.reserveActive {
+			s.checkActiveReserve(ctx, counted, reserve)
+			return
+		}
+		s.warmStandby(ctx, counted, reserve)
+	}
+
+	first, second := checkPrimary, checkReserve
+	if s.reserveFirst {
+		first, second = checkReserve, checkPrimary
+	}
+	first()
+	firstSamples := samples
+	second()
+	secondStarved := firstSamples > 0 && samples == firstSamples
+
+	switch {
+	case s.reserveActive:
+		if secondStarved {
+			s.reserveFirst = !s.reserveFirst
+		}
+	default:
+		// On the primary the reserve goes first only for one sweep, and only while a
+		// failover would not already know it has somewhere to go: its dead members
+		// must not slow down the verdict on a dying primary.
+		s.reserveFirst = secondStarved && !s.reserveFirst && !s.reserveKnownUsable(reserve)
+	}
+	return usable, known
+}
+
+// sweepDue reports whether the idle reserve is probed this pass: on the cadence, on
+// the first pass (a fresh process knows nothing about the tier it may need in a
+// minute), and right after a sweep that got no budget.
+func (s *TierSelector) sweepDue() bool {
+	return s.warmEvery > 0 && (s.pass == 1 || s.pass%s.warmEvery == 0 || s.reserveFirst)
+}
+
+// checkActiveReserve judges the reserve tier while it carries traffic, by the same
+// rules as the primary: held-out members, early exit, an unasked member is unknown.
+func (s *TierSelector) checkActiveReserve(ctx context.Context, probe memberProbe, reserve []string) {
+	usable, known := s.tierUsable(ctx, probe, reserve)
+	switch {
+	case !known:
+	case usable:
+		s.reserveFail = 0
+	default:
+		s.reserveFail++
 	}
 }
 
@@ -582,9 +691,9 @@ func (s *TierSelector) reaskOnce(ctx context.Context, probe memberProbe, m strin
 	return ok2, total2
 }
 
-// forgetDeparted drops held-out records for members that are in neither tier any
-// more — a transport switch renames every proxy, and the old names were otherwise
-// held (and counted) forever without ever being probed again.
+// forgetDeparted drops held-out records and samples of members that are in neither
+// tier any more — a transport switch renames every proxy, and the old names were
+// otherwise held (and counted) forever without ever being probed again.
 func (s *TierSelector) forgetDeparted(primary, reserve []string) {
 	current := make(map[string]bool, len(primary)+len(reserve))
 	for _, m := range primary {
@@ -598,11 +707,17 @@ func (s *TierSelector) forgetDeparted(primary, reserve []string) {
 			delete(s.heldOut, m)
 		}
 	}
+	for m := range s.samples {
+		if !current[m] {
+			delete(s.samples, m)
+		}
+	}
 }
 
 // judge turns one member's probe result into a usable/unusable verdict and keeps
 // the held-out set in step with it. Callers must not invoke it on a blind sample.
 func (s *TierSelector) judge(member string, ok, total int) bool {
+	s.record(member, ok, total)
 	if s.reaches(ok, total) {
 		s.release(member, ok, total)
 		return true
